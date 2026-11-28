@@ -52,7 +52,7 @@ VWAP_ELIGIBLE_TICKERS = {
 }
 
 # Ativos lidos de forma invertida (queda do ativo = viés de alta para risco)
-INVERTED_TICKERS = {"^VIX", "DX-Y.NYB"}
+INVERTED_TICKERS = {"^VIX", "DX-Y.NYB", "IEF"}
 LABELS = {
     "^GSPC": "US500",
     "^DJI": "US30",
@@ -60,6 +60,7 @@ LABELS = {
     "^NDX": "USTECH100",
     "^VIX": "VIX (inv)",
     "DX-Y.NYB": "DXY (inv)",
+    "IEF": "IEF (inv)",
 }
 
 RSI_PERIOD = 14
@@ -407,7 +408,7 @@ def render_summary_panel(
 ) -> None:
     st.markdown(SUMMARY_CSS, unsafe_allow_html=True)
 
-    # % de "viés de alta" de cada indicador (VIX/DXY já entram invertidos)
+    # % de "viés de alta" de cada indicador (VIX/DXY/IEF já entram invertidos)
     pcts = []
     if total_15m:
         pcts.append(acima_15m / total_15m * 100.0)
@@ -720,7 +721,7 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
     st.caption(
         "VWAP RTH (1m) ancorada em 09:30 ET calculada apenas para ETFs e Ações com volume positivo "
         "(Forex, índices e ativos sem volume confiável exibem '-'). "
-        "VIX e DXY usam leitura invertida nos demais indicadores de viés. "
+        "VIX, DXY e IEF usam leitura invertida nos indicadores de viés. "
         "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores."
     )
 
