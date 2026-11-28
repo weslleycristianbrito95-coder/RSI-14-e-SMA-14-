@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from typing import Dict, Tuple
 
 import numpy as np
@@ -32,6 +32,7 @@ TICKER_GROUPS: Dict[str, list] = {
     "Índices & ETFs": [
         "^GSPC", "^DJI", "^RUT", "^NDX",
         "SPY", "QQQ", "SMH", "IGV", "XLK", "XLC", "XLY", "XLF",
+        "HYG", "IEF",
     ],
     "Ações": ["AAPL", "NVDA", "MSFT", "AMZN", "MU", "AMD", "TSLA"],
     "Forex": [
@@ -43,6 +44,12 @@ TICKER_GROUPS: Dict[str, list] = {
 }
 TICKERS = [t for group in TICKER_GROUPS.values() for t in group]
 GROUP_OF = {t: g for g, ts in TICKER_GROUPS.items() for t in ts}
+
+# Ativos com volume centralizado/confiável para VWAP intraday (exclui Forex, índices e vol)
+VWAP_ELIGIBLE_TICKERS = {
+    "SPY", "QQQ", "SMH", "IGV", "XLK", "XLC", "XLY", "XLF", "HYG", "IEF",
+    "AAPL", "NVDA", "MSFT", "AMZN", "MU", "AMD", "TSLA",
+}
 
 # Ativos lidos de forma invertida (queda do ativo = viés de alta para risco)
 INVERTED_TICKERS = {"^VIX", "DX-Y.NYB"}
@@ -59,7 +66,10 @@ RSI_PERIOD = 14
 RSI_MA_PERIOD = 20
 SMA_5M_PERIOD = 20
 Z_WINDOW = 20
+RTH_OPEN_ET = time(9, 30)
+
 TIMEZONE_BRT = pytz.timezone("America/Sao_Paulo")
+TIMEZONE_NY = pytz.timezone("America/New_York")
 
 UP, DOWN, AMBER = "#10b981", "#ef4444", "#f59e0b"
 
@@ -97,10 +107,7 @@ def calculate_rsi_wilder(series: pd.Series, period: int = 14) -> pd.Series:
 
 
 def zscore_last(series: pd.Series, window: int = Z_WINDOW) -> float:
-    """Z-score da última observação contra as `window` observações ANTERIORES (sem incluí-la).
-
-    Equivale a (r - rolling(N).mean().shift(1)) / rolling(N).std(ddof=1).shift(1) na última linha.
-    """
+    """Z-score da última observação contra as `window` observações ANTERIORES (sem incluí-la)."""
     s = series.replace([np.inf, -np.inf], np.nan).dropna()
     if len(s) < window + 1:
         return np.nan
@@ -112,13 +119,74 @@ def zscore_last(series: pd.Series, window: int = Z_WINDOW) -> float:
 
 
 def log_range_return(high: pd.Series, low: pd.Series) -> pd.Series:
-    """Retorno logarítmico da amplitude: log(rng_t / rng_{t-1}), rng = High - Low.
-
-    Amplitude <= 0 vira NaN para evitar log(0) / divisão por zero (feriados, candles sem movimento).
-    """
+    """Retorno logarítmico da amplitude: log(rng_t / rng_{t-1}), rng = High - Low."""
     rng = (high - low).where(lambda s: s > 0)
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.log(rng / rng.shift(1))
+
+
+def calculate_rth_anchored_vwap(
+    ticker: str,
+    df_1m: pd.DataFrame,
+    now_ny: pd.Timestamp,
+    closed_only: bool,
+    is_inverted: bool,
+) -> Tuple[float, object]:
+    """Calcula a VWAP ancorada no candle de 1 minuto de abertura da sessão RTH (09:30 ET)
+    apenas para ativos com volume confiável.
+    """
+    if ticker not in VWAP_ELIGIBLE_TICKERS:
+        return np.nan, np.nan
+
+    required_cols = {"High", "Low", "Close", "Volume"}
+    if df_1m.empty or not required_cols.issubset(df_1m.columns):
+        return np.nan, np.nan
+
+    d = df_1m.dropna(subset=["High", "Low", "Close", "Volume"]).copy()
+    if d.empty:
+        return np.nan, np.nan
+
+    if d.index.tz is None:
+        d.index = d.index.tz_localize("UTC").tz_convert(TIMEZONE_NY)
+    else:
+        d.index = d.index.tz_convert(TIMEZONE_NY)
+
+    if closed_only:
+        d = d[d.index <= now_ny - timedelta(minutes=1)]
+
+    if d.empty:
+        return np.nan, np.nan
+
+    rth_all = d[d.index.time >= RTH_OPEN_ET]
+    if rth_all.empty:
+        return np.nan, np.nan
+
+    latest_session_date = rth_all.index[-1].date()
+    session_df = rth_all[rth_all.index.date == latest_session_date].copy()
+    session_df = session_df[session_df["Volume"] > 0]
+    if session_df.empty:
+        return np.nan, np.nan
+
+    vol = session_df["Volume"].astype(float)
+    cum_vol = vol.sum()
+    if not np.isfinite(cum_vol) or cum_vol <= 0:
+        return np.nan, np.nan
+
+    tp = (
+        session_df["High"].astype(float)
+        + session_df["Low"].astype(float)
+        + session_df["Close"].astype(float)
+    ) / 3.0
+
+    vwap_val = float((tp * vol).sum() / cum_vol)
+    last_close = float(session_df["Close"].iloc[-1])
+
+    if not np.isfinite(vwap_val) or not np.isfinite(last_close):
+        return np.nan, np.nan
+
+    raw_above = bool(last_close > vwap_val)
+    above_vwap = (not raw_above) if is_inverted else raw_above
+    return vwap_val, above_vwap
 
 
 def _extract_ticker_df(raw_data: pd.DataFrame, ticker: str, total_tickers: int) -> pd.DataFrame:
@@ -150,6 +218,7 @@ def fetch_and_process_data(
     include_extended: bool,
     closed_only: bool,
 ) -> Dict[str, pd.DataFrame]:
+    vwap_tickers = [t for t in tickers if t in VWAP_ELIGIBLE_TICKERS]
     try:
         raw_daily = yf.download(
             tickers=list(tickers), period="60d", interval="1d",
@@ -163,11 +232,20 @@ def fetch_and_process_data(
             tickers=list(tickers), period="2d", interval="5m",
             group_by="ticker", prepost=include_extended, threads=True, progress=False,
         )
+        raw_intraday_1m = (
+            yf.download(
+                tickers=vwap_tickers, period="2d", interval="1m",
+                group_by="ticker", prepost=False, threads=True, progress=False,
+            )
+            if vwap_tickers
+            else pd.DataFrame()
+        )
     except Exception:
         return {}
 
     processed: Dict[str, pd.DataFrame] = {}
     now_brt = pd.Timestamp.now(tz=TIMEZONE_BRT)
+    now_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
 
     for ticker in tickers:
         try:
@@ -185,7 +263,6 @@ def fetch_and_process_data(
                     daily_change_pct = float(pct_series.dropna().iloc[-1])
                 z_ret = zscore_last(pct_series * sign)
                 if {"High", "Low"}.issubset(df_d.columns):
-                    # Z-Score do retorno logarítmico da amplitude (não direcional: sem inversão)
                     r_amp = log_range_return(df_d["High"], df_d["Low"])
                     z_amp = zscore_last(r_amp, Z_WINDOW)
 
@@ -202,9 +279,14 @@ def fetch_and_process_data(
                         sma20_5m = df_5m["Close"].rolling(window=SMA_5M_PERIOD).mean().iloc[-1]
                         last_close_5m = df_5m["Close"].iloc[-1]
                         if pd.notna(sma20_5m) and pd.notna(last_close_5m):
-                            # Para ativos invertidos (VIX/DXY), preço < SMA20 = viés de alta (True)
                             raw_above = bool(last_close_5m > sma20_5m)
                             above_sma20_5m = (not raw_above) if is_inverted else raw_above
+
+            # --- Intraday 1m: VWAP Ancorada na Abertura RTH (09:30 ET) ---
+            df_1m = _extract_ticker_df(raw_intraday_1m, ticker, len(vwap_tickers))
+            vwap_rth, above_vwap_rth = calculate_rth_anchored_vwap(
+                ticker, df_1m, now_ny=now_ny, closed_only=closed_only, is_inverted=is_inverted
+            )
 
             # --- Intraday 15m ---
             df = _extract_ticker_df(raw_intraday_15m, ticker, len(tickers))
@@ -216,12 +298,12 @@ def fetch_and_process_data(
 
             df = _normalize_tz(df)
 
-            if closed_only:  # índice = início do candle; só mantém candles já encerrados
+            if closed_only:
                 df = df[df.index <= now_brt - timedelta(minutes=15)]
 
             rsi = calculate_rsi_wilder(df["Close"], period=rsi_len)
             if sign < 0:
-                rsi = 100.0 - rsi  # RSI(-P) == 100 - RSI(P)
+                rsi = 100.0 - rsi
 
             df["RSI"] = rsi
             df["RSI_MA"] = rsi.rolling(window=ma_len).mean()
@@ -233,6 +315,8 @@ def fetch_and_process_data(
             df["Acima_Media"] = df["RSI"] > df["RSI_MA"]
             df["Daily_Change_Pct"] = daily_change_pct
             df["Above_SMA20_5m"] = above_sma20_5m
+            df["VWAP_RTH"] = vwap_rth
+            df["Above_VWAP_RTH"] = above_vwap_rth
             df["Z_Score_20d"] = z_ret
             df["Z_Score_Amp_20d"] = z_amp
             processed[ticker] = df
@@ -246,6 +330,8 @@ def fetch_and_process_data(
 # Gráficos
 # ----------------------------------------------------------------------------
 def fmt_price(ticker: str, price: float) -> str:
+    if pd.isna(price):
+        return "-"
     if ticker.endswith("=X") or ticker == "DX-Y.NYB":
         return f"{price:.{3 if 'JPY' in ticker else 4}f}"
     if ticker.startswith("^"):
@@ -294,13 +380,11 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
         above = rsi > ma
         color = UP if above[-1] else DOWN
 
-        # zonas e referências
         fig.add_hrect(y0=70, y1=100, fillcolor="rgba(239,68,68,0.07)", line_width=0, layer="below", row=row, col=col)
         fig.add_hrect(y0=0, y1=30, fillcolor="rgba(16,185,129,0.07)", line_width=0, layer="below", row=row, col=col)
         for lvl, dash in ((70, "dash"), (30, "dash"), (50, "dot")):
             fig.add_hline(y=lvl, line_dash=dash, line_width=1, line_color="rgba(255,255,255,0.18)", row=row, col=col)
 
-        # SMA + preenchimento verde (RSI > SMA) e vermelho (RSI < SMA) entre as duas curvas
         fig.add_trace(go.Scatter(
             x=x, y=ma, mode="lines", name="SMA",
             line=dict(color=AMBER, width=1.4, dash="dot"),
@@ -314,7 +398,6 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
             x=x, y=np.where(above, ma, rsi), mode="lines", line=dict(width=0),
             fill="tonexty", fillcolor="rgba(239,68,68,0.28)", hoverinfo="skip"), row=row, col=col)
 
-        # RSI colorido por trecho: verde quando RSI > SMA, vermelho quando RSI < SMA
         for state, seg_color in ((True, UP), (False, DOWN)):
             seg = above[1:] == state
             k = int(seg.sum())
@@ -328,13 +411,11 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
                 x=xs, y=ys, mode="lines", connectgaps=False,
                 line=dict(color=seg_color, width=2), hoverinfo="skip"), row=row, col=col)
 
-        # camada invisível só para o hover mostrar o valor do RSI
         fig.add_trace(go.Scatter(
             x=x, y=rsi, mode="markers", name="RSI",
             marker=dict(size=1, opacity=0),
             hovertemplate="RSI %{y:.1f}<extra></extra>"), row=row, col=col)
 
-        # último ponto
         fig.add_trace(go.Scatter(
             x=[x[-1]], y=[rsi[-1]], mode="markers", hoverinfo="skip",
             marker=dict(size=8, color=color, line=dict(color="#fff", width=1.2))), row=row, col=col)
@@ -379,6 +460,8 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
     acima_count = 0
     sma5m_above_count = 0
     sma5m_below_count = 0
+    vwap_above_count = 0
+    vwap_below_count = 0
     z_pos, z_neg = 0, 0
     rsi_col, ma_col = f"RSI ({rsi_len})", f"Média RSI ({ma_len})"
 
@@ -390,7 +473,6 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
         is_above, was_above = bool(last["Acima_Media"]), bool(prev["Acima_Media"])
         acima_count += is_above
 
-        # Contagem SMA 20 (5m)
         above_5m = last["Above_SMA20_5m"]
         if pd.notna(above_5m):
             if bool(above_5m):
@@ -402,7 +484,18 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
         else:
             sma5m_status = "-"
 
-        # Variação diária
+        vwap_val = float(last["VWAP_RTH"]) if pd.notna(last["VWAP_RTH"]) else np.nan
+        above_vwap = last["Above_VWAP_RTH"]
+        if pd.notna(above_vwap):
+            if bool(above_vwap):
+                vwap_above_count += 1
+                vwap_status = "ACIMA"
+            else:
+                vwap_below_count += 1
+                vwap_status = "ABAIXO"
+        else:
+            vwap_status = "-"
+
         daily_chg = float(last["Daily_Change_Pct"]) if pd.notna(last["Daily_Change_Pct"]) else np.nan
 
         z_val = float(last["Z_Score_20d"]) if pd.notna(last["Z_Score_20d"]) else np.nan
@@ -423,6 +516,8 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
             "Ativo": label(ticker),
             "Último Candle (BRT)": df.index[-1].strftime("%d/%m %H:%M"),
             "Preço": fmt_price(ticker, float(last["Close"])),
+            "VWAP RTH (1m)": fmt_price(ticker, vwap_val),
+            "Status VWAP": vwap_status,
             "Var. Dia (%)": daily_chg,
             rsi_col: float(last["RSI"]),
             ma_col: float(last["RSI_MA"]),
@@ -437,6 +532,7 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
     summary_df = pd.DataFrame(rows)
     total = len(summary_df)
     total_5m = sma5m_above_count + sma5m_below_count
+    total_vwap = vwap_above_count + vwap_below_count
 
     if z_pos > z_neg:
         z_winner = f"POS ({z_pos} vs {z_neg}) ✅"
@@ -447,9 +543,9 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
 
     c1, c2, c3, c4, c5, c6 = st.columns(6)
     c1.metric("15m: Acima Média RSI", f"{acima_count} de {total}")
-    c2.metric("15m: Abaixo Média RSI", f"{total - acima_count} de {total}")
-    c3.metric("5m: Acima SMA 20", f"{sma5m_above_count} de {total_5m}")
-    c4.metric("5m: Abaixo SMA 20", f"{sma5m_below_count} de {total_5m}")
+    c2.metric("5m: Acima SMA 20", f"{sma5m_above_count} de {total_5m}")
+    c3.metric("1m: Acima VWAP RTH", f"{vwap_above_count} de {total_vwap}")
+    c4.metric("1m: Abaixo VWAP RTH", f"{vwap_below_count} de {total_vwap}")
     c5.metric("Dominância Z-Score (20d)", z_winner)
     c6.metric("Atualização (BRT)", datetime.now(TIMEZONE_BRT).strftime("%H:%M:%S"))
 
@@ -491,7 +587,7 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
 
     styled = (
         summary_df.style
-        .map(hl_status, subset=["Status 15m", "SMA 20 (5m)"])
+        .map(hl_status, subset=["Status 15m", "SMA 20 (5m)", "Status VWAP"])
         .map(hl_daily, subset=["Var. Dia (%)"])
         .map(hl_event, subset=["Sinal Último Candle"])
         .map(hl_z, subset=["Z-Score (20d)", "Z-Score Amp (20d)"])
@@ -506,10 +602,10 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
     )
     stretch(st.dataframe, styled, hide_index=True)
     st.caption(
-        "VIX e DXY: RSI, Z-Score de retorno e SMA 20 (5m) calculados com leitura invertida "
-        "(preço abaixo da média = viés de alta). A Var. Dia (%) exibe a variação nominal do ativo. "
-        "Z-Score Amp = z-score do retorno logarítmico da amplitude diária, log((H-L)_t / (H-L)_t-1), "
-        "contra os 20 pregões anteriores (candle diário atual pode estar incompleto)."
+        "VWAP RTH (1m) ancorada em 09:30 ET calculada apenas para ETFs e Ações com volume positivo "
+        "(Forex, índices e ativos sem volume confiável exibem '-'). "
+        "VIX e DXY usam leitura invertida nos demais indicadores de viés. "
+        "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores."
     )
 
     st.subheader(f"RSI({rsi_len}) vs. Média ({ma_len}) — Gráfico de 15 Minutos")
