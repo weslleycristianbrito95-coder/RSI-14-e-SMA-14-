@@ -97,7 +97,10 @@ def calculate_rsi_wilder(series: pd.Series, period: int = 14) -> pd.Series:
 
 
 def zscore_last(series: pd.Series, window: int = Z_WINDOW) -> float:
-    """Z-score da última observação contra as `window` observações ANTERIORES (sem incluí-la)."""
+    """Z-score da última observação contra as `window` observações ANTERIORES (sem incluí-la).
+
+    Equivale a (r - rolling(N).mean().shift(1)) / rolling(N).std(ddof=1).shift(1) na última linha.
+    """
     s = series.replace([np.inf, -np.inf], np.nan).dropna()
     if len(s) < window + 1:
         return np.nan
@@ -106,6 +109,16 @@ def zscore_last(series: pd.Series, window: int = Z_WINDOW) -> float:
     if not np.isfinite(sd) or sd <= 0:
         return np.nan
     return float((s.iloc[-1] - base.mean()) / sd)
+
+
+def log_range_return(high: pd.Series, low: pd.Series) -> pd.Series:
+    """Retorno logarítmico da amplitude: log(rng_t / rng_{t-1}), rng = High - Low.
+
+    Amplitude <= 0 vira NaN para evitar log(0) / divisão por zero (feriados, candles sem movimento).
+    """
+    rng = (high - low).where(lambda s: s > 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.log(rng / rng.shift(1))
 
 
 def _extract_ticker_df(raw_data: pd.DataFrame, ticker: str, total_tickers: int) -> pd.DataFrame:
@@ -172,8 +185,9 @@ def fetch_and_process_data(
                     daily_change_pct = float(pct_series.dropna().iloc[-1])
                 z_ret = zscore_last(pct_series * sign)
                 if {"High", "Low"}.issubset(df_d.columns):
-                    low = df_d["Low"].replace(0, np.nan)
-                    z_amp = zscore_last((df_d["High"] - df_d["Low"]) / low)
+                    # Z-Score do retorno logarítmico da amplitude (não direcional: sem inversão)
+                    r_amp = log_range_return(df_d["High"], df_d["Low"])
+                    z_amp = zscore_last(r_amp, Z_WINDOW)
 
             # --- Intraday 5m: Preço vs SMA(20) ---
             above_sma20_5m = np.nan
@@ -493,7 +507,9 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
     stretch(st.dataframe, styled, hide_index=True)
     st.caption(
         "VIX e DXY: RSI, Z-Score de retorno e SMA 20 (5m) calculados com leitura invertida "
-        "(preço abaixo da média = viés de alta). A Var. Dia (%) exibe a variação nominal do ativo."
+        "(preço abaixo da média = viés de alta). A Var. Dia (%) exibe a variação nominal do ativo. "
+        "Z-Score Amp = z-score do retorno logarítmico da amplitude diária, log((H-L)_t / (H-L)_t-1), "
+        "contra os 20 pregões anteriores (candle diário atual pode estar incompleto)."
     )
 
     st.subheader(f"RSI({rsi_len}) vs. Média ({ma_len}) — Gráfico de 15 Minutos")
