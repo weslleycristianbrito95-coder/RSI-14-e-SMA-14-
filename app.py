@@ -18,8 +18,36 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    [data-testid="stMetricValue"] { font-size: 1.35rem !important; }
-    [data-testid="stMetricLabel"] { font-size: 0.82rem !important; }
+    [data-testid="stMetricValue"] {
+        font-size: 1.45rem !important;
+        font-weight: 700 !important;
+    }
+    [data-testid="stMetricLabel"] {
+        font-size: 0.80rem !important;
+        opacity: 0.85;
+    }
+    [data-testid="stMetricDelta"] {
+        font-size: 0.78rem !important;
+    }
+    .macro-banner {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 0.65rem 1rem;
+        margin-bottom: 0.85rem;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .macro-title {
+        font-size: 1.15rem;
+        font-weight: 700;
+        letter-spacing: 0.03em;
+    }
+    .macro-meta {
+        font-size: 0.82rem;
+        opacity: 0.8;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -327,132 +355,6 @@ def fetch_and_process_data(
 
 
 # ----------------------------------------------------------------------------
-# Painel de resumo (termômetro + cards de amplitude)
-# ----------------------------------------------------------------------------
-SUMMARY_CSS = """
-<style>
-.vm-hero{border:1px solid rgba(255,255,255,.10);border-radius:14px;padding:16px 20px;
-  background:linear-gradient(135deg,rgba(255,255,255,.04),rgba(255,255,255,.01));margin-bottom:12px}
-.vm-hero-top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
-.vm-kicker{font-size:.72rem;letter-spacing:.08em;text-transform:uppercase;opacity:.6}
-.vm-verdict{font-size:1.7rem;font-weight:800;line-height:1.1}
-.vm-score{font-size:2.2rem;font-weight:800;line-height:1}
-.vm-score small{font-size:.9rem;font-weight:500;opacity:.6}
-.vm-gauge{position:relative;height:12px;border-radius:8px;margin:14px 0 4px;
-  background:linear-gradient(90deg,#ef4444 0%,#f59e0b 50%,#10b981 100%)}
-.vm-marker{position:absolute;top:-5px;width:4px;height:22px;background:#fff;border-radius:2px;
-  box-shadow:0 0 0 2px rgba(0,0,0,.45);transform:translateX(-50%)}
-.vm-scale{display:flex;justify-content:space-between;font-size:.68rem;opacity:.5}
-.vm-card{border:1px solid rgba(255,255,255,.10);border-radius:12px;padding:12px 14px;
-  background:rgba(255,255,255,.025);height:100%}
-.vm-card-title{font-size:.78rem;font-weight:600;opacity:.85}
-.vm-card-sub{font-size:.66rem;opacity:.5;margin-bottom:6px}
-.vm-pct{font-size:1.9rem;font-weight:800;line-height:1.1}
-.vm-count{font-size:.75rem;opacity:.7;margin-left:6px;font-weight:500}
-.vm-bar{display:flex;height:8px;border-radius:6px;overflow:hidden;margin:8px 0 4px;background:rgba(255,255,255,.08)}
-.vm-legend{display:flex;justify-content:space-between;font-size:.68rem;opacity:.75}
-</style>
-"""
-
-
-def _tone(pct: float) -> str:
-    if pct is None or not np.isfinite(pct):
-        return "#888888"
-    if pct >= 60:
-        return UP
-    if pct <= 40:
-        return DOWN
-    return AMBER
-
-
-def _verdict(score: float):
-    # Limiares ARBITRÁRIOS (heurística de leitura, não calibrada estatisticamente)
-    if score >= 70:
-        return "RISK-ON FORTE", UP
-    if score >= 55:
-        return "RISK-ON", UP
-    if score > 45:
-        return "NEUTRO / DIVIDIDO", AMBER
-    if score > 30:
-        return "RISK-OFF", DOWN
-    return "RISK-OFF FORTE", DOWN
-
-
-def _breadth_card(title: str, subtitle: str, up: int, down: int, up_lbl="Acima", down_lbl="Abaixo") -> str:
-    total = up + down
-    if total == 0:
-        return (
-            f'<div class="vm-card"><div class="vm-card-title">{title}</div>'
-            f'<div class="vm-card-sub">{subtitle}</div><div class="vm-pct">–</div></div>'
-        )
-    pct = up / total * 100.0
-    color = _tone(pct)
-    return (
-        f'<div class="vm-card"><div class="vm-card-title">{title}</div>'
-        f'<div class="vm-card-sub">{subtitle}</div>'
-        f'<div><span class="vm-pct" style="color:{color}">{pct:.0f}%</span>'
-        f'<span class="vm-count">{up} de {total}</span></div>'
-        f'<div class="vm-bar"><div style="width:{pct:.1f}%;background:{UP}"></div>'
-        f'<div style="width:{100 - pct:.1f}%;background:{DOWN}"></div></div>'
-        f'<div class="vm-legend"><span style="color:{UP}">▲ {up_lbl} {up}</span>'
-        f'<span style="color:{DOWN}">▼ {down_lbl} {down}</span></div></div>'
-    )
-
-
-def render_summary_panel(
-    acima_15m: int, total_15m: int,
-    sma5_up: int, sma5_down: int,
-    vwap_up: int, vwap_down: int,
-    z_pos: int, z_neg: int,
-) -> None:
-    st.markdown(SUMMARY_CSS, unsafe_allow_html=True)
-
-    # % de "viés de alta" de cada indicador (VIX/DXY já entram invertidos)
-    pcts = []
-    if total_15m:
-        pcts.append(acima_15m / total_15m * 100.0)
-    if sma5_up + sma5_down:
-        pcts.append(sma5_up / (sma5_up + sma5_down) * 100.0)
-    if vwap_up + vwap_down:
-        pcts.append(vwap_up / (vwap_up + vwap_down) * 100.0)
-    if z_pos + z_neg:
-        pcts.append(z_pos / (z_pos + z_neg) * 100.0)
-
-    score = float(np.mean(pcts)) if pcts else 50.0  # média simples, pesos iguais
-    verdict, vcolor = _verdict(score)
-    now = datetime.now(TIMEZONE_BRT).strftime("%H:%M:%S")
-
-    hero = (
-        '<div class="vm-hero"><div class="vm-hero-top">'
-        '<div><div class="vm-kicker">Viés agregado do mercado</div>'
-        f'<div class="vm-verdict" style="color:{vcolor}">{verdict}</div></div>'
-        f'<div style="text-align:right"><div class="vm-kicker">Placar · atualizado {now} BRT</div>'
-        f'<div class="vm-score" style="color:{vcolor}">{score:.0f}<small> / 100</small></div></div></div>'
-        f'<div class="vm-gauge"><div class="vm-marker" style="left:{score:.1f}%"></div></div>'
-        '<div class="vm-scale"><span>Risk-off</span><span>Neutro</span><span>Risk-on</span></div></div>'
-    )
-    st.markdown(hero, unsafe_allow_html=True)
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.markdown(
-        _breadth_card("RSI vs Média · 15m", "RSI acima da sua média", acima_15m, total_15m - acima_15m),
-        unsafe_allow_html=True,
-    )
-    c2.markdown(
-        _breadth_card("Preço vs SMA 20 · 5m", "Fechamento acima da SMA", sma5_up, sma5_down),
-        unsafe_allow_html=True,
-    )
-    c3.markdown(
-        _breadth_card("Preço vs VWAP RTH · 1m", "Ancorada 09:30 ET (ETFs/ações)", vwap_up, vwap_down),
-        unsafe_allow_html=True,
-    )
-    c4.markdown(
-        _breadth_card("Z-Score retorno · 20d", "Ativos com z > 0 vs z < 0", z_pos, z_neg, "Positivos", "Negativos"),
-        unsafe_allow_html=True,
-    )
-
-
-# ----------------------------------------------------------------------------
 # Gráficos
 # ----------------------------------------------------------------------------
 def fmt_price(ticker: str, price: float) -> str:
@@ -657,12 +559,85 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
 
     summary_df = pd.DataFrame(rows)
     total = len(summary_df)
+    total_5m = sma5m_above_count + sma5m_below_count
+    total_vwap = vwap_above_count + vwap_below_count
 
-    render_summary_panel(
-        int(acima_count), int(total),
-        int(sma5m_above_count), int(sma5m_below_count),
-        int(vwap_above_count), int(vwap_below_count),
-        int(z_pos), int(z_neg),
+    below_15m = total - acima_count
+    pct_15m = (acima_count / total * 100.0) if total else 0.0
+    pct_5m = (sma5m_above_count / total_5m * 100.0) if total_5m else 0.0
+    pct_vwap = (vwap_above_count / total_vwap * 100.0) if total_vwap else 0.0
+
+    bull_votes = sum([
+        acima_count > below_15m,
+        sma5m_above_count > sma5m_below_count,
+        vwap_above_count > vwap_below_count,
+        z_pos > z_neg,
+    ])
+    if bull_votes >= 3:
+        regime_txt, regime_color = "VIÉS DE ALTA (CONSENSO)", UP
+    elif bull_votes <= 1:
+        regime_txt, regime_color = "VIÉS DE BAIXA (CONSENSO)", DOWN
+    else:
+        regime_txt, regime_color = "VIÉS MISTO / TRANSIÇÃO", AMBER
+
+    now_str = datetime.now(TIMEZONE_BRT).strftime("%H:%M:%S")
+    st.markdown(
+        f"""
+        <div class="macro-banner">
+            <div>
+                <span class="macro-title">VIÉS MACRO 15M</span>
+                <span style="margin-left: 0.75rem; color: {regime_color}; font-weight: 700; font-size: 0.88rem;">
+                    ● {regime_txt}
+                </span>
+            </div>
+            <div class="macro-meta">Atualizado (BRT): <b>{now_str}</b></div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    row1_c1, row1_c2, row1_c3 = st.columns(3)
+    row1_c1.metric(
+        "15m · RSI vs Média",
+        f"{acima_count} de {total} acima",
+        delta=f"{pct_15m:.1f}% alta · {below_15m} abaixo",
+        delta_color="normal" if acima_count >= below_15m else "inverse",
+    )
+    row1_c2.metric(
+        "5m · Preço vs SMA 20",
+        f"{sma5m_above_count} de {total_5m} acima",
+        delta=f"{pct_5m:.1f}% alta · {sma5m_below_count} abaixo",
+        delta_color="normal" if sma5m_above_count >= sma5m_below_count else "inverse",
+    )
+    row1_c3.metric(
+        "1m · VWAP RTH (09:30 ET)",
+        f"{vwap_above_count} de {total_vwap} acima",
+        delta=f"{pct_vwap:.1f}% alta · {vwap_below_count} abaixo",
+        delta_color="normal" if vwap_above_count >= vwap_below_count else "inverse",
+    )
+
+    z_total = z_pos + z_neg
+    z_pct_pos = (z_pos / z_total * 100.0) if z_total else 0.0
+    z_delta = z_pos - z_neg
+
+    row2_c1, row2_c2, row2_c3 = st.columns(3)
+    row2_c1.metric(
+        "Dominância Z-Score (20d)",
+        f"POS {z_pos} vs NEG {z_neg}",
+        delta=f"Saldo {z_delta:+d} ({z_pct_pos:.1f}% POS)",
+        delta_color="normal" if z_delta >= 0 else "inverse",
+    )
+    row2_c2.metric(
+        "Abaixo Média RSI (15m)",
+        f"{below_15m} de {total}",
+        delta=f"{100.0 - pct_15m:.1f}% do universo",
+        delta_color="off",
+    )
+    row2_c3.metric(
+        "Abaixo VWAP RTH (1m)",
+        f"{vwap_below_count} de {total_vwap}",
+        delta=f"{100.0 - pct_vwap:.1f}% elegíveis",
+        delta_color="off",
     )
 
     missing = [label(t) for t in TICKERS if t not in data_map]
@@ -737,8 +712,6 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
 
 
 def main() -> None:
-    st.title("VIÉS MACRO 15M")
-
     with st.sidebar:
         st.header("Parâmetros")
         rsi_len = st.number_input("Período RSI", min_value=2, max_value=50, value=RSI_PERIOD)
