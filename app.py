@@ -142,16 +142,7 @@ def _normalize_tz(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(ttl=30, show_spinner=False)
-def fetch_daily(tickers: Tuple[str, ...]) -> pd.DataFrame:
-    """Candles diários (baseline dos Z-Scores). Cache de 30s para reduzir chamadas ao Yahoo."""
-    return yf.download(
-        tickers=list(tickers), period="60d", interval="1d",
-        group_by="ticker", threads=True, progress=False,
-    )
-
-
-@st.cache_data(ttl=5, show_spinner=False)
+@st.cache_data(ttl=25, show_spinner=False)
 def fetch_and_process_data(
     tickers: Tuple[str, ...],
     rsi_len: int,
@@ -160,7 +151,10 @@ def fetch_and_process_data(
     closed_only: bool,
 ) -> Dict[str, pd.DataFrame]:
     try:
-        raw_daily = fetch_daily(tickers)
+        raw_daily = yf.download(
+            tickers=list(tickers), period="60d", interval="1d",
+            group_by="ticker", threads=True, progress=False,
+        )
         raw_intraday_15m = yf.download(
             tickers=list(tickers), period="10d", interval="15m",
             group_by="ticker", prepost=include_extended, threads=True, progress=False,
@@ -459,11 +453,6 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
     c5.metric("Dominância Z-Score (20d)", z_winner)
     c6.metric("Atualização (BRT)", datetime.now(TIMEZONE_BRT).strftime("%H:%M:%S"))
 
-    if closed_only:
-        st.caption("Modo: somente candles fechados (sem repaint).")
-    else:
-        st.caption("Modo: AO VIVO — o candle em formação entra no cálculo; sinais podem mudar antes do fechamento.")
-
     missing = [label(t) for t in TICKERS if t not in data_map]
     if missing:
         st.caption(f"Sem dados suficientes agora: {', '.join(missing)}")
@@ -543,15 +532,8 @@ def main() -> None:
         rsi_len = st.number_input("Período RSI", min_value=2, max_value=50, value=RSI_PERIOD)
         ma_len = st.number_input("Média Móvel no RSI (SMA)", min_value=2, max_value=50, value=RSI_MA_PERIOD)
         include_extended = st.checkbox("Incluir Pré / After-Market", value=False)
-        closed_only = st.checkbox(
-            "Somente candles fechados (sem repaint)", value=False,
-            help="Desmarcado = tempo real: o candle em formação entra no RSI e pode mudar de cor/cruzar a média antes de fechar.",
-        )
-        auto_refresh = st.checkbox("Auto-atualizar", value=True)
-        refresh_s = st.slider(
-            "Intervalo de atualização (s)", min_value=5, max_value=60, value=15,
-            help="Intervalos muito curtos aumentam o risco de bloqueio/rate limit do Yahoo Finance.",
-        )
+        closed_only = st.checkbox("Somente candles fechados (sem repaint)", value=True)
+        auto_refresh = st.checkbox("Auto-atualizar (30s)", value=True)
         candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=78)
         ncols = st.slider("Colunas de gráficos", min_value=2, max_value=4, value=3)
 
@@ -561,7 +543,7 @@ def main() -> None:
     args = (int(rsi_len), int(ma_len), include_extended, closed_only, candles_chart, ncols)
 
     if auto_refresh:
-        @st.fragment(run_every=int(refresh_s))
+        @st.fragment(run_every=30)
         def auto_updating_view():
             render_dashboard(*args)
 
