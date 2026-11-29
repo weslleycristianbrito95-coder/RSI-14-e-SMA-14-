@@ -26,7 +26,7 @@ st.markdown(
 )
 
 # ----------------------------------------------------------------------------
-# Universo
+# Universo (Forex ordenado por hipótese de lógica econômica, não por backtest)
 # ----------------------------------------------------------------------------
 TICKER_GROUPS: Dict[str, list] = {
     "Índices & ETFs": [
@@ -36,12 +36,24 @@ TICKER_GROUPS: Dict[str, list] = {
     ],
     "Ações": ["AAPL", "NVDA", "MSFT", "AMZN", "MU", "AMD", "TSLA"],
     "Forex": [
-        "EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "NZDUSD=X",
-        "AUDJPY=X", "NZDJPY=X", "USDCHF=X", "MXNUSD=X",
+        # 1. Crosses de carry / apetite ao risco
+        "AUDJPY=X", "NZDJPY=X",
+        # 2. Diferencial de juros EUA-Japão + risco global
+        "USDJPY=X",
+        # 3. Proxies de risco sem filtro de JPY
+        "AUDUSD=X",
+        # 4. Emergentes high-yield (cotados como USD/EM -> leitura invertida)
+        "MXN=X", "ZAR=X",
+        # 5. Pares centrais do dólar / outros crosses
+        "EURUSD=X", "GBPUSD=X", "NZDUSD=X", "AUDCAD=X", "NZDJPY=X", "USDCHF=X",
     ],
     "Cripto": ["BTC-USD", "ETH-USD", "SOL-USD", "ICP-USD", "RENDER-USD", "FET-USD", "NEAR-USD"],
     "Volatilidade & Macro": ["^VIX", "DX-Y.NYB"],
 }
+# Remove duplicatas preservando a ordem exata da lista
+for _g, _ts in TICKER_GROUPS.items():
+    TICKER_GROUPS[_g] = list(dict.fromkeys(_ts))
+
 TICKERS = [t for group in TICKER_GROUPS.values() for t in group]
 GROUP_OF = {t: g for g, ts in TICKER_GROUPS.items() for t in ts}
 
@@ -52,7 +64,8 @@ VWAP_ELIGIBLE_TICKERS = {
 }
 
 # Ativos lidos de forma invertida (queda do ativo = viés de alta para risco)
-INVERTED_TICKERS = {"^VIX", "DX-Y.NYB", "IEF", "SHY"}
+INVERTED_TICKERS = {"^VIX", "DX-Y.NYB", "IEF", "SHY", "MXN=X", "ZAR=X"}
+
 LABELS = {
     "^GSPC": "US500",
     "^DJI": "US30",
@@ -62,6 +75,22 @@ LABELS = {
     "DX-Y.NYB": "DXY (inv)",
     "IEF": "IEF (inv)",
     "SHY": "SHY (inv)",
+    "MXN=X": "USDMXN (inv)",
+    "ZAR=X": "USDZAR (inv)",
+}
+
+FOREX_TIER = {
+    "AUDJPY=X": "1 · Carry / Risco",
+    "NZDJPY=X": "1 · Carry / Risco",
+    "USDJPY=X": "2 · Juros US / JPY",
+    "AUDUSD=X": "3 · Proxy Risco",
+    "MXN=X": "4 · EM High-Yield (inv)",
+    "ZAR=X": "4 · EM High-Yield (inv)",
+    "EURUSD=X": "5 · Majors USD",
+    "GBPUSD=X": "5 · Majors USD",
+    "NZDUSD=X": "5 · Majors USD",
+    "AUDCAD=X": "5 · Outros Crosses",
+    "USDCHF=X": "5 · Majors USD",
 }
 
 RSI_PERIOD = 14
@@ -409,7 +438,7 @@ def render_summary_panel(
 ) -> None:
     st.markdown(SUMMARY_CSS, unsafe_allow_html=True)
 
-    # % de "viés de alta" de cada indicador (VIX/DXY/IEF/SHY já entram invertidos)
+    # % de "viés de alta" de cada indicador (VIX/DXY/IEF/SHY/MXN/ZAR já entram invertidos)
     pcts = []
     if total_15m:
         pcts.append(acima_15m / total_15m * 100.0)
@@ -641,6 +670,7 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
 
         rows.append({
             "Grupo": GROUP_OF[ticker],
+            "Camada FX": FOREX_TIER.get(ticker, "-"),
             "Ativo": label(ticker),
             "Último Candle (BRT)": df.index[-1].strftime("%d/%m %H:%M"),
             "Preço": fmt_price(ticker, float(last["Close"])),
@@ -722,7 +752,8 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
     st.caption(
         "VWAP RTH (1m) ancorada em 09:30 ET calculada apenas para ETFs e Ações com volume positivo "
         "(Forex, índices e ativos sem volume confiável exibem '-'). "
-        "VIX, DXY, IEF e SHY usam leitura invertida nos indicadores de viés. "
+        "VIX, DXY, IEF, SHY, USDMXN e USDZAR usam leitura invertida nos indicadores de viés. "
+        "A ordem e a coluna 'Camada FX' refletem uma hipótese de lógica econômica (não testada em backtest próprio). "
         "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores."
     )
 
