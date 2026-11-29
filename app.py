@@ -31,10 +31,10 @@ st.markdown(
 TICKER_GROUPS: Dict[str, List[str]] = {
     "Índices & ETFs": [
         "^GSPC", "^DJI", "^RUT", "^NDX",
-        "SPY", "QQQ", "SMH", "IGV", "XLK", "XLC", "XLY", "XLF",
+        "SPY", "QQQ", "SMH", "IGV", "XLK", "XLC", "XLY",
         "HYG", "IEF", "SHY",
     ],
-    "Bancos & Financeiro": ["KBE", "KRE", "KBWB", "JPM", "BAC", "GS"],
+    "Bancos & Financeiro": ["XLF", "KBE", "KRE", "KBWB", "JPM", "BAC", "GS"],
     "Ações": ["AAPL", "NVDA", "MSFT", "AMZN", "MU", "AMD", "TSLA"],
     "Forex": [
         "EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "NZDUSD=X",
@@ -215,7 +215,6 @@ def _extract_ticker_df(raw_data: pd.DataFrame, ticker: str) -> pd.DataFrame:
                 return sub.copy()
         return pd.DataFrame()
 
-    # Colunas simples (caso de requisição única sem MultiIndex)
     return raw_data.copy()
 
 
