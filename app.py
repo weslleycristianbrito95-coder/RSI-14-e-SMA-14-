@@ -37,7 +37,7 @@ TICKER_GROUPS: Dict[str, list] = {
     "Ações": ["AAPL", "NVDA", "MSFT", "AMZN", "MU", "AMD", "TSLA"],
     "Forex": [
         "EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "NZDUSD=X",
-        "AUDJPY=X", "NZDJPY=X", "USDCHF=X", "MXNUSD=X",
+        "AUDJPY=X", "NZDJPY=X", "USDCHF=X", "MXNUSD=X", "USDMXN=X", "USDZAR=X",
     ],
     "Cripto": ["BTC-USD", "ETH-USD", "SOL-USD", "ICP-USD", "RENDER-USD", "FET-USD", "NEAR-USD"],
     "Volatilidade & Macro": ["^VIX", "DX-Y.NYB"],
@@ -52,7 +52,7 @@ VWAP_ELIGIBLE_TICKERS = {
 }
 
 # Ativos lidos de forma invertida (queda do ativo = viés de alta para risco)
-INVERTED_TICKERS = {"^VIX", "DX-Y.NYB", "IEF", "SHY"}
+INVERTED_TICKERS = {"^VIX", "DX-Y.NYB", "IEF", "SHY", "USDMXN=X", "USDZAR=X"}
 LABELS = {
     "^GSPC": "US500",
     "^DJI": "US30",
@@ -62,6 +62,8 @@ LABELS = {
     "DX-Y.NYB": "DXY (inv)",
     "IEF": "IEF (inv)",
     "SHY": "SHY (inv)",
+    "USDMXN=X": "USDMXN (inv)",
+    "USDZAR=X": "USDZAR (inv)",
 }
 
 RSI_PERIOD = 14
@@ -409,7 +411,7 @@ def render_summary_panel(
 ) -> None:
     st.markdown(SUMMARY_CSS, unsafe_allow_html=True)
 
-    # % de "viés de alta" de cada indicador (VIX/DXY/IEF/SHY já entram invertidos)
+    # % de "viés de alta" de cada indicador (VIX/DXY/IEF/SHY/USDMXN/USDZAR já entram invertidos)
     pcts = []
     if total_15m:
         pcts.append(acima_15m / total_15m * 100.0)
@@ -464,7 +466,7 @@ def fmt_price(ticker: str, price: float) -> str:
         return f"{price:.{3 if 'JPY' in ticker else 4}f}"
     if ticker.startswith("^"):
         return f"{price:,.2f}"
-    return f"${price:.4f}" if price < 1 else f"${price:,.2f}"
+    return f"\${price:.4f}" if price < 1 else f"\${price:,.2f}"
 
 
 def chart_title(ticker: str, df: pd.DataFrame) -> str:
@@ -601,170 +603,4 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
         is_above, was_above = bool(last["Acima_Media"]), bool(prev["Acima_Media"])
         acima_count += is_above
 
-        above_5m = last["Above_SMA20_5m"]
-        if pd.notna(above_5m):
-            if bool(above_5m):
-                sma5m_above_count += 1
-                sma5m_status = "ACIMA"
-            else:
-                sma5m_below_count += 1
-                sma5m_status = "ABAIXO"
-        else:
-            sma5m_status = "-"
-
-        vwap_val = float(last["VWAP_RTH"]) if pd.notna(last["VWAP_RTH"]) else np.nan
-        above_vwap = last["Above_VWAP_RTH"]
-        if pd.notna(above_vwap):
-            if bool(above_vwap):
-                vwap_above_count += 1
-                vwap_status = "ACIMA"
-            else:
-                vwap_below_count += 1
-                vwap_status = "ABAIXO"
-        else:
-            vwap_status = "-"
-
-        daily_chg = float(last["Daily_Change_Pct"]) if pd.notna(last["Daily_Change_Pct"]) else np.nan
-
-        z_val = float(last["Z_Score_20d"]) if pd.notna(last["Z_Score_20d"]) else np.nan
-        if pd.notna(z_val):
-            z_pos += z_val > 0
-            z_neg += z_val < 0
-        z_amp = float(last["Z_Score_Amp_20d"]) if pd.notna(last["Z_Score_Amp_20d"]) else np.nan
-
-        if is_above and not was_above:
-            evento = "CRUZOU PARA CIMA"
-        elif not is_above and was_above:
-            evento = "CRUZOU PARA BAIXO"
-        else:
-            evento = "Mantendo tendência"
-
-        rows.append({
-            "Grupo": GROUP_OF[ticker],
-            "Ativo": label(ticker),
-            "Último Candle (BRT)": df.index[-1].strftime("%d/%m %H:%M"),
-            "Preço": fmt_price(ticker, float(last["Close"])),
-            "VWAP RTH (1m)": fmt_price(ticker, vwap_val),
-            "Status VWAP": vwap_status,
-            "Var. Dia (%)": daily_chg,
-            rsi_col: float(last["RSI"]),
-            ma_col: float(last["RSI_MA"]),
-            "Spread (RSI - MA)": float(last["Spread"]),
-            "SMA 20 (5m)": sma5m_status,
-            "Z-Score (20d)": z_val,
-            "Z-Score Amp (20d)": z_amp,
-            "Status 15m": "ACIMA DA MÉDIA" if is_above else "ABAIXO DA MÉDIA",
-            "Sinal Último Candle": evento,
-        })
-
-    summary_df = pd.DataFrame(rows)
-    total = len(summary_df)
-
-    render_summary_panel(
-        int(acima_count), int(total),
-        int(sma5m_above_count), int(sma5m_below_count),
-        int(vwap_above_count), int(vwap_below_count),
-        int(z_pos), int(z_neg),
-    )
-
-    missing = [label(t) for t in TICKERS if t not in data_map]
-    if missing:
-        st.caption(f"Sem dados suficientes agora: {', '.join(missing)}")
-
-    def hl_status(v):
-        if v in ("ACIMA DA MÉDIA", "ACIMA"):
-            return f"background-color: rgba(16,185,129,0.25); color: {UP}; font-weight: bold;"
-        if v in ("ABAIXO DA MÉDIA", "ABAIXO"):
-            return f"background-color: rgba(239,68,68,0.25); color: {DOWN}; font-weight: bold;"
-        return ""
-
-    def hl_daily(v):
-        if pd.isna(v):
-            return ""
-        if v > 0:
-            return f"color: {UP}; font-weight: bold;"
-        if v < 0:
-            return f"color: {DOWN}; font-weight: bold;"
-        return ""
-
-    def hl_event(v):
-        if "CIMA" in v:
-            return f"color: {UP}; font-weight: bold;"
-        if "BAIXO" in v:
-            return f"color: {DOWN}; font-weight: bold;"
-        return "color: #888888;"
-
-    def hl_z(v):
-        if pd.isna(v):
-            return ""
-        if v > 1.5:
-            return f"background-color: rgba(16,185,129,0.2); color: {UP}; font-weight: bold;"
-        if v < -1.5:
-            return f"background-color: rgba(239,68,68,0.2); color: {DOWN}; font-weight: bold;"
-        return ""
-
-    styled = (
-        summary_df.style
-        .map(hl_status, subset=["Status 15m", "SMA 20 (5m)", "Status VWAP"])
-        .map(hl_daily, subset=["Var. Dia (%)"])
-        .map(hl_event, subset=["Sinal Último Candle"])
-        .map(hl_z, subset=["Z-Score (20d)", "Z-Score Amp (20d)"])
-        .format({
-            "Var. Dia (%)": "{:+.2f}%",
-            rsi_col: "{:.2f}",
-            ma_col: "{:.2f}",
-            "Spread (RSI - MA)": "{:+.2f}",
-            "Z-Score (20d)": "{:+.2f}",
-            "Z-Score Amp (20d)": "{:+.2f}",
-        }, na_rep="-")
-    )
-    stretch(st.dataframe, styled, hide_index=True)
-    st.caption(
-        "VWAP RTH (1m) ancorada em 09:30 ET calculada apenas para ETFs e Ações com volume positivo "
-        "(Forex, índices e ativos sem volume confiável exibem '-'). "
-        "VIX, DXY, IEF e SHY usam leitura invertida nos indicadores de viés. "
-        "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores."
-    )
-
-    st.subheader(f"RSI({rsi_len}) vs. Média ({ma_len}) — Gráfico de 15 Minutos")
-    tabs = st.tabs(list(TICKER_GROUPS))
-    for tab, (group, tks) in zip(tabs, TICKER_GROUPS.items()):
-        with tab:
-            active = [t for t in tks if t in data_map]
-            if not active:
-                st.info("Sem dados para este grupo no momento.")
-                continue
-            fig = build_group_figure(active, data_map, candles_chart, ncols)
-            stretch(st.plotly_chart, fig, key=f"chart_{group}", config={"displayModeBar": False})
-
-
-def main() -> None:
-    st.title("VIÉS MACRO 15M")
-
-    with st.sidebar:
-        st.header("Parâmetros")
-        rsi_len = st.number_input("Período RSI", min_value=2, max_value=50, value=RSI_PERIOD)
-        ma_len = st.number_input("Média Móvel no RSI (SMA)", min_value=2, max_value=50, value=RSI_MA_PERIOD)
-        include_extended = st.checkbox("Incluir Pré / After-Market", value=False)
-        closed_only = st.checkbox("Somente candles fechados (sem repaint)", value=True)
-        auto_refresh = st.checkbox("Auto-atualizar (30s)", value=True)
-        candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=78)
-        ncols = st.slider("Colunas de gráficos", min_value=2, max_value=4, value=3)
-
-        if stretch(st.button, "Atualizar Agora"):
-            st.cache_data.clear()
-
-    args = (int(rsi_len), int(ma_len), include_extended, closed_only, candles_chart, ncols)
-
-    if auto_refresh:
-        @st.fragment(run_every=30)
-        def auto_updating_view():
-            render_dashboard(*args)
-
-        auto_updating_view()
-    else:
-        render_dashboard(*args)
-
-
-if __name__ == "__main__":
-    main()
+        above_5m = last["Above_
