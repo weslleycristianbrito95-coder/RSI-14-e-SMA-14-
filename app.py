@@ -32,7 +32,7 @@ TICKER_GROUPS: Dict[str, list] = {
     "Índices & ETFs": [
         "^GSPC", "^DJI", "^RUT", "^NDX",
         "SPY", "QQQ", "SMH", "IGV", "XLK", "XLC", "XLY", "XLF",
-        "HYG", "IEF",
+        "HYG", "IEF", "SHY",
     ],
     "Ações": ["AAPL", "NVDA", "MSFT", "AMZN", "MU", "AMD", "TSLA"],
     "Forex": [
@@ -47,12 +47,12 @@ GROUP_OF = {t: g for g, ts in TICKER_GROUPS.items() for t in ts}
 
 # Ativos com volume centralizado/confiável para VWAP intraday (exclui Forex, índices e vol)
 VWAP_ELIGIBLE_TICKERS = {
-    "SPY", "QQQ", "SMH", "IGV", "XLK", "XLC", "XLY", "XLF", "HYG", "IEF",
+    "SPY", "QQQ", "SMH", "IGV", "XLK", "XLC", "XLY", "XLF", "HYG", "IEF", "SHY",
     "AAPL", "NVDA", "MSFT", "AMZN", "MU", "AMD", "TSLA",
 }
 
 # Ativos lidos de forma invertida (queda do ativo = viés de alta para risco)
-INVERTED_TICKERS = {"^VIX", "DX-Y.NYB"}
+INVERTED_TICKERS = {"^VIX", "DX-Y.NYB", "IEF", "SHY"}
 LABELS = {
     "^GSPC": "US500",
     "^DJI": "US30",
@@ -60,6 +60,8 @@ LABELS = {
     "^NDX": "USTECH100",
     "^VIX": "VIX (inv)",
     "DX-Y.NYB": "DXY (inv)",
+    "IEF": "IEF (inv)",
+    "SHY": "SHY (inv)",
 }
 
 RSI_PERIOD = 14
@@ -407,7 +409,7 @@ def render_summary_panel(
 ) -> None:
     st.markdown(SUMMARY_CSS, unsafe_allow_html=True)
 
-    # % de "viés de alta" de cada indicador (VIX/DXY já entram invertidos)
+    # % de "viés de alta" de cada indicador (VIX/DXY/IEF/SHY já entram invertidos)
     pcts = []
     if total_15m:
         pcts.append(acima_15m / total_15m * 100.0)
@@ -720,7 +722,7 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
     st.caption(
         "VWAP RTH (1m) ancorada em 09:30 ET calculada apenas para ETFs e Ações com volume positivo "
         "(Forex, índices e ativos sem volume confiável exibem '-'). "
-        "VIX e DXY usam leitura invertida nos demais indicadores de viés. "
+        "VIX, DXY, IEF e SHY usam leitura invertida nos indicadores de viés. "
         "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores."
     )
 
