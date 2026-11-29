@@ -1,5 +1,5 @@
 from datetime import datetime, time, timedelta
-from typing import Dict, List, Tuple
+from typing import Dict, Tuple
 
 import numpy as np
 import pandas as pd
@@ -28,13 +28,13 @@ st.markdown(
 # ----------------------------------------------------------------------------
 # Universo
 # ----------------------------------------------------------------------------
-TICKER_GROUPS: Dict[str, List[str]] = {
+TICKER_GROUPS: Dict[str, list] = {
     "Índices & ETFs": [
         "^GSPC", "^DJI", "^RUT", "^NDX",
         "SPY", "QQQ", "SMH", "IGV", "XLK", "XLC", "XLY",
         "HYG", "IEF", "SHY",
     ],
-    "Bancos & Financeiro": ["XLF", "KBE", "KRE", "KBWB", "JPM", "BAC", "GS"],
+    "Bancos & Financeiro": ["KBE", "KRE", "KBWB", "XLF"],
     "Ações": ["AAPL", "NVDA", "MSFT", "AMZN", "MU", "AMD", "TSLA"],
     "Forex": [
         "EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "NZDUSD=X",
@@ -43,13 +43,13 @@ TICKER_GROUPS: Dict[str, List[str]] = {
     "Cripto": ["BTC-USD", "ETH-USD", "SOL-USD", "ICP-USD", "RENDER-USD", "FET-USD", "NEAR-USD"],
     "Volatilidade & Macro": ["^VIX", "DX-Y.NYB"],
 }
-TICKERS: List[str] = [t for group in TICKER_GROUPS.values() for t in group]
-GROUP_OF: Dict[str, str] = {t: g for g, ts in TICKER_GROUPS.items() for t in ts}
+TICKERS = [t for group in TICKER_GROUPS.values() for t in group]
+GROUP_OF = {t: g for g, ts in TICKER_GROUPS.items() for t in ts}
 
 # Ativos com volume centralizado/confiável para VWAP intraday (exclui Forex, índices e vol)
 VWAP_ELIGIBLE_TICKERS = {
-    "SPY", "QQQ", "SMH", "IGV", "XLK", "XLC", "XLY", "XLF", "HYG", "IEF", "SHY",
-    "KBE", "KRE", "KBWB", "JPM", "BAC", "GS",
+    "SPY", "QQQ", "SMH", "IGV", "XLK", "XLC", "XLY", "XLF", "KBE", "KRE", "KBWB",
+    "HYG", "IEF", "SHY",
     "AAPL", "NVDA", "MSFT", "AMZN", "MU", "AMD", "TSLA",
 }
 
@@ -104,7 +104,7 @@ def calculate_rsi_wilder(series: pd.Series, period: int = 14) -> pd.Series:
 
     with np.errstate(divide="ignore", invalid="ignore"):
         rs = avg_gain / avg_loss
-        rsi = 100.0 - (100.0 / (1.0 + rs))
+        rsi = 100 - (100 / (1 + rs))  # avg_loss == 0 -> rs = inf -> RSI = 100
 
     flat = (avg_gain == 0) & (avg_loss == 0)
     return rsi.where(~flat, 50.0)
@@ -116,7 +116,7 @@ def zscore_last(series: pd.Series, window: int = Z_WINDOW) -> float:
     if len(s) < window + 1:
         return np.nan
     base = s.iloc[-(window + 1):-1]
-    sd = float(base.std(ddof=1))
+    sd = base.std(ddof=1)
     if not np.isfinite(sd) or sd <= 0:
         return np.nan
     return float((s.iloc[-1] - base.mean()) / sd)
@@ -129,16 +129,6 @@ def log_range_return(high: pd.Series, low: pd.Series) -> pd.Series:
         return np.log(rng / rng.shift(1))
 
 
-def _filter_closed_bars(df: pd.DataFrame, now_dt: pd.Timestamp, bar_delta: timedelta) -> pd.DataFrame:
-    """Remove o último candle caso ele ainda esteja aberto segundo o timestamp de início da barra."""
-    if df.empty:
-        return df
-    last_ts = df.index[-1]
-    if now_dt < last_ts + bar_delta:
-        return df.iloc[:-1]
-    return df
-
-
 def calculate_rth_anchored_vwap(
     ticker: str,
     df_1m: pd.DataFrame,
@@ -146,7 +136,9 @@ def calculate_rth_anchored_vwap(
     closed_only: bool,
     is_inverted: bool,
 ) -> Tuple[float, object]:
-    """Calcula a VWAP ancorada na abertura da sessão RTH (09:30 ET) para ativos elegíveis."""
+    """Calcula a VWAP ancorada no candle de 1 minuto de abertura da sessão RTH (09:30 ET)
+    apenas para ativos com volume confiável.
+    """
     if ticker not in VWAP_ELIGIBLE_TICKERS:
         return np.nan, np.nan
 
@@ -154,17 +146,18 @@ def calculate_rth_anchored_vwap(
     if df_1m.empty or not required_cols.issubset(df_1m.columns):
         return np.nan, np.nan
 
-    d = df_1m.copy()
+    d = df_1m.dropna(subset=["High", "Low", "Close", "Volume"]).copy()
+    if d.empty:
+        return np.nan, np.nan
+
     if d.index.tz is None:
         d.index = d.index.tz_localize("UTC").tz_convert(TIMEZONE_NY)
     else:
         d.index = d.index.tz_convert(TIMEZONE_NY)
 
-    d = d.sort_index()
     if closed_only:
-        d = _filter_closed_bars(d, now_ny, timedelta(minutes=1))
+        d = d[d.index <= now_ny - timedelta(minutes=1)]
 
-    d = d.dropna(subset=["High", "Low", "Close", "Volume"])
     if d.empty:
         return np.nan, np.nan
 
@@ -179,7 +172,7 @@ def calculate_rth_anchored_vwap(
         return np.nan, np.nan
 
     vol = session_df["Volume"].astype(float)
-    cum_vol = float(vol.sum())
+    cum_vol = vol.sum()
     if not np.isfinite(cum_vol) or cum_vol <= 0:
         return np.nan, np.nan
 
@@ -200,55 +193,25 @@ def calculate_rth_anchored_vwap(
     return vwap_val, above_vwap
 
 
-def _extract_ticker_df(raw_data: pd.DataFrame, ticker: str) -> pd.DataFrame:
-    """Extrai o DataFrame OHLCV de um ticker independentemente do formato retornado pelo yfinance."""
+def _extract_ticker_df(raw_data: pd.DataFrame, ticker: str, total_tickers: int) -> pd.DataFrame:
     if raw_data is None or raw_data.empty:
         return pd.DataFrame()
-
+    if total_tickers == 1:
+        return raw_data.copy()
     if isinstance(raw_data.columns, pd.MultiIndex):
-        for lvl in range(raw_data.columns.nlevels):
-            vals = raw_data.columns.get_level_values(lvl)
-            if ticker in vals:
-                sub = raw_data.xs(ticker, axis=1, level=lvl)
-                if isinstance(sub.columns, pd.MultiIndex):
-                    sub.columns = sub.columns.get_level_values(0)
-                return sub.copy()
-        return pd.DataFrame()
-
-    return raw_data.copy()
+        if ticker in raw_data.columns.get_level_values(0):
+            return raw_data[ticker].copy()
+        if ticker in raw_data.columns.get_level_values(-1):
+            return raw_data.xs(ticker, axis=1, level=-1).copy()
+    return pd.DataFrame()
 
 
 def _normalize_tz(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    if out.index.tz is None:
-        out.index = out.index.tz_localize("UTC").tz_convert(TIMEZONE_BRT)
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC").tz_convert(TIMEZONE_BRT)
     else:
-        out.index = out.index.tz_convert(TIMEZONE_BRT)
-    return out.sort_index()
-
-
-def _safe_download(
-    tickers: List[str],
-    period: str,
-    interval: str,
-    prepost: bool = False,
-) -> pd.DataFrame:
-    if not tickers:
-        return pd.DataFrame()
-    try:
-        df = yf.download(
-            tickers=tickers,
-            period=period,
-            interval=interval,
-            group_by="ticker",
-            prepost=prepost,
-            threads=True,
-            progress=False,
-            auto_adjust=False,
-        )
-        return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
-    except Exception:
-        return pd.DataFrame()
+        df.index = df.index.tz_convert(TIMEZONE_BRT)
+    return df
 
 
 @st.cache_data(ttl=25, show_spinner=False)
@@ -259,19 +222,36 @@ def fetch_and_process_data(
     include_extended: bool,
     closed_only: bool,
 ) -> Dict[str, pd.DataFrame]:
-    ticker_list = list(tickers)
-    vwap_tickers = [t for t in ticker_list if t in VWAP_ELIGIBLE_TICKERS]
-
-    raw_daily = _safe_download(ticker_list, period="60d", interval="1d", prepost=False)
-    raw_intraday_15m = _safe_download(ticker_list, period="10d", interval="15m", prepost=include_extended)
-    raw_intraday_5m = _safe_download(ticker_list, period="2d", interval="5m", prepost=include_extended)
-    raw_intraday_1m = _safe_download(vwap_tickers, period="2d", interval="1m", prepost=False)
+    vwap_tickers = [t for t in tickers if t in VWAP_ELIGIBLE_TICKERS]
+    try:
+        raw_daily = yf.download(
+            tickers=list(tickers), period="60d", interval="1d",
+            group_by="ticker", threads=True, progress=False,
+        )
+        raw_intraday_15m = yf.download(
+            tickers=list(tickers), period="10d", interval="15m",
+            group_by="ticker", prepost=include_extended, threads=True, progress=False,
+        )
+        raw_intraday_5m = yf.download(
+            tickers=list(tickers), period="2d", interval="5m",
+            group_by="ticker", prepost=include_extended, threads=True, progress=False,
+        )
+        raw_intraday_1m = (
+            yf.download(
+                tickers=vwap_tickers, period="2d", interval="1m",
+                group_by="ticker", prepost=False, threads=True, progress=False,
+            )
+            if vwap_tickers
+            else pd.DataFrame()
+        )
+    except Exception:
+        return {}
 
     processed: Dict[str, pd.DataFrame] = {}
     now_brt = pd.Timestamp.now(tz=TIMEZONE_BRT)
     now_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
 
-    for ticker in ticker_list:
+    for ticker in tickers:
         try:
             is_inverted = ticker in INVERTED_TICKERS
             sign = -1.0 if is_inverted else 1.0
@@ -279,57 +259,58 @@ def fetch_and_process_data(
             # --- Dados Diários: Variação Diária e Z-Scores (baseline = 20 pregões anteriores) ---
             daily_change_pct = np.nan
             z_ret, z_amp = np.nan, np.nan
-            df_d = _extract_ticker_df(raw_daily, ticker)
+            df_d = _extract_ticker_df(raw_daily, ticker, len(tickers))
             if not df_d.empty and "Close" in df_d.columns:
-                df_d = df_d.sort_index().dropna(subset=["Close"])
-                if not df_d.empty:
-                    pct_series = df_d["Close"].pct_change() * 100.0
-                    valid_pct = pct_series.dropna()
-                    if not valid_pct.empty:
-                        daily_change_pct = float(valid_pct.iloc[-1])
-                    z_ret = zscore_last(pct_series * sign, Z_WINDOW)
-                    if {"High", "Low"}.issubset(df_d.columns):
-                        r_amp = log_range_return(df_d["High"], df_d["Low"])
-                        z_amp = zscore_last(r_amp, Z_WINDOW)
+                df_d = df_d.dropna(subset=["Close"])
+                pct_series = df_d["Close"].pct_change() * 100.0
+                if len(pct_series.dropna()) >= 1:
+                    daily_change_pct = float(pct_series.dropna().iloc[-1])
+                z_ret = zscore_last(pct_series * sign)
+                if {"High", "Low"}.issubset(df_d.columns):
+                    r_amp = log_range_return(df_d["High"], df_d["Low"])
+                    z_amp = zscore_last(r_amp, Z_WINDOW)
 
             # --- Intraday 5m: Preço vs SMA(20) ---
             above_sma20_5m = np.nan
-            df_5m = _extract_ticker_df(raw_intraday_5m, ticker)
+            df_5m = _extract_ticker_df(raw_intraday_5m, ticker, len(tickers))
             if not df_5m.empty and "Close" in df_5m.columns:
-                df_5m = _normalize_tz(df_5m)
-                if closed_only:
-                    df_5m = _filter_closed_bars(df_5m, now_brt, timedelta(minutes=5))
-                df_5m = df_5m.dropna(subset=["Close"])
-                if len(df_5m) >= SMA_5M_PERIOD:
-                    sma20_5m = df_5m["Close"].rolling(window=SMA_5M_PERIOD, min_periods=SMA_5M_PERIOD).mean().iloc[-1]
-                    last_close_5m = df_5m["Close"].iloc[-1]
-                    if pd.notna(sma20_5m) and pd.notna(last_close_5m):
-                        raw_above = bool(last_close_5m > sma20_5m)
-                        above_sma20_5m = (not raw_above) if is_inverted else raw_above
+                df_5m = df_5m.dropna(subset=["Close"]).copy()
+                if not df_5m.empty:
+                    df_5m = _normalize_tz(df_5m)
+                    if closed_only:
+                        df_5m = df_5m[df_5m.index <= now_brt - timedelta(minutes=5)]
+                    if len(df_5m) >= SMA_5M_PERIOD:
+                        sma20_5m = df_5m["Close"].rolling(window=SMA_5M_PERIOD).mean().iloc[-1]
+                        last_close_5m = df_5m["Close"].iloc[-1]
+                        if pd.notna(sma20_5m) and pd.notna(last_close_5m):
+                            raw_above = bool(last_close_5m > sma20_5m)
+                            above_sma20_5m = (not raw_above) if is_inverted else raw_above
 
             # --- Intraday 1m: VWAP Ancorada na Abertura RTH (09:30 ET) ---
-            df_1m = _extract_ticker_df(raw_intraday_1m, ticker)
+            df_1m = _extract_ticker_df(raw_intraday_1m, ticker, len(vwap_tickers))
             vwap_rth, above_vwap_rth = calculate_rth_anchored_vwap(
                 ticker, df_1m, now_ny=now_ny, closed_only=closed_only, is_inverted=is_inverted
             )
 
             # --- Intraday 15m ---
-            df = _extract_ticker_df(raw_intraday_15m, ticker)
+            df = _extract_ticker_df(raw_intraday_15m, ticker, len(tickers))
             if df.empty or "Close" not in df.columns:
                 continue
-            df = _normalize_tz(df)
-            if closed_only:
-                df = _filter_closed_bars(df, now_brt, timedelta(minutes=15))
-            df = df.dropna(subset=["Close"])
+            df = df.dropna(subset=["Close"]).copy()
             if df.empty:
                 continue
+
+            df = _normalize_tz(df)
+
+            if closed_only:
+                df = df[df.index <= now_brt - timedelta(minutes=15)]
 
             rsi = calculate_rsi_wilder(df["Close"], period=rsi_len)
             if sign < 0:
                 rsi = 100.0 - rsi
 
             df["RSI"] = rsi
-            df["RSI_MA"] = rsi.rolling(window=ma_len, min_periods=ma_len).mean()
+            df["RSI_MA"] = rsi.rolling(window=ma_len).mean()
             df = df.dropna(subset=["RSI", "RSI_MA"])
             if len(df) < 2:
                 continue
@@ -389,6 +370,7 @@ def _tone(pct: float) -> str:
 
 
 def _verdict(score: float):
+    # Limiares ARBITRÁRIOS (heurística de leitura, não calibrada estatisticamente)
     if score >= 70:
         return "RISK-ON FORTE", UP
     if score >= 55:
@@ -426,10 +408,10 @@ def render_summary_panel(
     sma5_up: int, sma5_down: int,
     vwap_up: int, vwap_down: int,
     z_pos: int, z_neg: int,
-    updated_at_str: str,
 ) -> None:
     st.markdown(SUMMARY_CSS, unsafe_allow_html=True)
 
+    # % de "viés de alta" de cada indicador (VIX/DXY/IEF/SHY já entram invertidos)
     pcts = []
     if total_15m:
         pcts.append(acima_15m / total_15m * 100.0)
@@ -440,14 +422,15 @@ def render_summary_panel(
     if z_pos + z_neg:
         pcts.append(z_pos / (z_pos + z_neg) * 100.0)
 
-    score = float(np.mean(pcts)) if pcts else 50.0
+    score = float(np.mean(pcts)) if pcts else 50.0  # média simples, pesos iguais
     verdict, vcolor = _verdict(score)
+    now = datetime.now(TIMEZONE_BRT).strftime("%H:%M:%S")
 
     hero = (
         '<div class="vm-hero"><div class="vm-hero-top">'
         '<div><div class="vm-kicker">Viés agregado do mercado</div>'
         f'<div class="vm-verdict" style="color:{vcolor}">{verdict}</div></div>'
-        f'<div style="text-align:right"><div class="vm-kicker">Placar · atualizado {updated_at_str} BRT</div>'
+        f'<div style="text-align:right"><div class="vm-kicker">Placar · atualizado {now} BRT</div>'
         f'<div class="vm-score" style="color:{vcolor}">{score:.0f}<small> / 100</small></div></div></div>'
         f'<div class="vm-gauge"><div class="vm-marker" style="left:{score:.1f}%"></div></div>'
         '<div class="vm-scale"><span>Risk-off</span><span>Neutro</span><span>Risk-on</span></div></div>'
@@ -477,13 +460,13 @@ def render_summary_panel(
 # Gráficos
 # ----------------------------------------------------------------------------
 def fmt_price(ticker: str, price: float) -> str:
-    if price is None or not np.isfinite(price):
+    if pd.isna(price):
         return "-"
     if ticker.endswith("=X") or ticker == "DX-Y.NYB":
         return f"{price:.{3 if 'JPY' in ticker else 4}f}"
     if ticker.startswith("^"):
         return f"{price:,.2f}"
-    return f"${price:.4f}" if price < 1 else f"${price:,.2f}"
+    return f"\${price:.4f}" if price < 1 else f"\${price:,.2f}"
 
 
 def chart_title(ticker: str, df: pd.DataFrame) -> str:
@@ -500,9 +483,7 @@ def chart_title(ticker: str, df: pd.DataFrame) -> str:
 
 
 def tick_config(x_labels: np.ndarray, n_ticks: int = 5):
-    if len(x_labels) == 0:
-        return [], []
-    idx = np.unique(np.linspace(0, len(x_labels) - 1, min(n_ticks, len(x_labels))).round().astype(int))
+    idx = np.unique(np.linspace(0, len(x_labels) - 1, n_ticks).round().astype(int))
     vals, texts, prev_day = [], [], None
     for i in idx:
         day, hm = x_labels[i].split(" ")
@@ -514,12 +495,11 @@ def tick_config(x_labels: np.ndarray, n_ticks: int = 5):
 
 def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure:
     n = len(tickers)
-    nrows = max(1, int(np.ceil(n / ncols)))
+    nrows = int(np.ceil(n / ncols))
     fig = make_subplots(
         rows=nrows, cols=ncols,
         subplot_titles=[chart_title(t, data_map[t]) for t in tickers],
-        vertical_spacing=min(0.14, 0.28 / nrows),
-        horizontal_spacing=0.05,
+        vertical_spacing=0.2 / nrows, horizontal_spacing=0.05,
     )
 
     for idx, ticker in enumerate(tickers):
@@ -549,8 +529,6 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
             fill="tonexty", fillcolor="rgba(239,68,68,0.28)", hoverinfo="skip"), row=row, col=col)
 
         for state, seg_color in ((True, UP), (False, DOWN)):
-            if len(above) < 2:
-                continue
             seg = above[1:] == state
             k = int(seg.sum())
             if k == 0:
@@ -619,11 +597,11 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
 
     for ticker in TICKERS:
         df = data_map.get(ticker)
-        if df is None or len(df) < 2:
+        if df is None:
             continue
         last, prev = df.iloc[-1], df.iloc[-2]
         is_above, was_above = bool(last["Acima_Media"]), bool(prev["Acima_Media"])
-        acima_count += int(is_above)
+        acima_count += is_above
 
         above_5m = last["Above_SMA20_5m"]
         if pd.notna(above_5m):
@@ -652,8 +630,8 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
 
         z_val = float(last["Z_Score_20d"]) if pd.notna(last["Z_Score_20d"]) else np.nan
         if pd.notna(z_val):
-            z_pos += int(z_val > 0)
-            z_neg += int(z_val < 0)
+            z_pos += z_val > 0
+            z_neg += z_val < 0
         z_amp = float(last["Z_Score_Amp_20d"]) if pd.notna(last["Z_Score_Amp_20d"]) else np.nan
 
         if is_above and not was_above:
@@ -683,14 +661,12 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
 
     summary_df = pd.DataFrame(rows)
     total = len(summary_df)
-    now_str = datetime.now(TIMEZONE_BRT).strftime("%H:%M:%S")
 
     render_summary_panel(
         int(acima_count), int(total),
         int(sma5m_above_count), int(sma5m_below_count),
         int(vwap_above_count), int(vwap_below_count),
         int(z_pos), int(z_neg),
-        updated_at_str=now_str,
     )
 
     missing = [label(t) for t in TICKERS if t not in data_map]
@@ -714,83 +690,4 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
         return ""
 
     def hl_event(v):
-        if "CIMA" in v:
-            return f"color: {UP}; font-weight: bold;"
-        if "BAIXO" in v:
-            return f"color: {DOWN}; font-weight: bold;"
-        return "color: #888888;"
-
-    def hl_z(v):
-        if pd.isna(v):
-            return ""
-        if v > 1.5:
-            return f"background-color: rgba(16,185,129,0.2); color: {UP}; font-weight: bold;"
-        if v < -1.5:
-            return f"background-color: rgba(239,68,68,0.2); color: {DOWN}; font-weight: bold;"
-        return ""
-
-    styled = (
-        summary_df.style
-        .map(hl_status, subset=["Status 15m", "SMA 20 (5m)", "Status VWAP"])
-        .map(hl_daily, subset=["Var. Dia (%)"])
-        .map(hl_event, subset=["Sinal Último Candle"])
-        .map(hl_z, subset=["Z-Score (20d)", "Z-Score Amp (20d)"])
-        .format({
-            "Var. Dia (%)": "{:+.2f}%",
-            rsi_col: "{:.2f}",
-            ma_col: "{:.2f}",
-            "Spread (RSI - MA)": "{:+.2f}",
-            "Z-Score (20d)": "{:+.2f}",
-            "Z-Score Amp (20d)": "{:+.2f}",
-        }, na_rep="-")
-    )
-    stretch(st.dataframe, styled, hide_index=True)
-    st.caption(
-        "VWAP RTH (1m) ancorada em 09:30 ET calculada apenas para ETFs e Ações com volume positivo "
-        "(Forex, índices e ativos sem volume confiável exibem '-'). "
-        "VIX, DXY, IEF e SHY usam leitura invertida nos indicadores de viés. "
-        "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores."
-    )
-
-    st.subheader(f"RSI({rsi_len}) vs. Média ({ma_len}) — Gráfico de 15 Minutos")
-    tabs = st.tabs(list(TICKER_GROUPS))
-    for tab, (group, tks) in zip(tabs, TICKER_GROUPS.items()):
-        with tab:
-            active = [t for t in tks if t in data_map]
-            if not active:
-                st.info("Sem dados para este grupo no momento.")
-                continue
-            fig = build_group_figure(active, data_map, candles_chart, ncols)
-            stretch(st.plotly_chart, fig, key=f"chart_{group}", config={"displayModeBar": False})
-
-
-def main() -> None:
-    st.title("VIÉS MACRO 15M")
-
-    with st.sidebar:
-        st.header("Parâmetros")
-        rsi_len = st.number_input("Período RSI", min_value=2, max_value=50, value=RSI_PERIOD)
-        ma_len = st.number_input("Média Móvel no RSI (SMA)", min_value=2, max_value=50, value=RSI_MA_PERIOD)
-        include_extended = st.checkbox("Incluir Pré / After-Market", value=False)
-        closed_only = st.checkbox("Somente candles fechados (sem repaint)", value=True)
-        auto_refresh = st.checkbox("Auto-atualizar (30s)", value=True)
-        candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=78)
-        ncols = st.slider("Colunas de gráficos", min_value=2, max_value=4, value=3)
-
-        if stretch(st.button, "Atualizar Agora"):
-            st.cache_data.clear()
-
-    args = (int(rsi_len), int(ma_len), include_extended, closed_only, candles_chart, ncols)
-
-    if auto_refresh:
-        @st.fragment(run_every=30)
-        def auto_updating_view():
-            render_dashboard(*args)
-
-        auto_updating_view()
-    else:
-        render_dashboard(*args)
-
-
-if __name__ == "__main__":
-    main()
+        if "C
