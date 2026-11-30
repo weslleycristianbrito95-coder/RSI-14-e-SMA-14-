@@ -774,6 +774,7 @@ GEX_RISK_FREE = 0.04        # taxa livre de risco anual (efeito desprezível em 
 GEX_DIV_YIELD = 0.0         # dividend yield contínuo
 GEX_MIN_T_MINUTES = 15      # piso de tempo até o fechamento (evita gamma explosivo perto das 16:00)
 GEX_MIN_IV = 0.01           # IVs abaixo de 1% são tratadas como lixo do Yahoo e ignoradas
+GEX_REFRESH_SECONDS = 5 * 60  # intervalo de atualização da coleta GEX (5 minutos)
 GEX_HISTORY_BUCKET_MIN = 5  # tamanho do bloco de tempo do GEX acumulado do dia
 GEX_HISTORY_FILE = Path(__file__).with_name("gex_0dte_historico.csv")
 GEX_HISTORY_COLS = ["Data_NY", "Bucket_NY", "Ativo", "Spot", "Call_GEX", "Put_GEX", "Net_GEX", "Contratos"]
@@ -944,9 +945,9 @@ def gex_history_today(ativo: str, today_occ: str) -> pd.DataFrame:
     return d
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=GEX_REFRESH_SECONDS, show_spinner=False)
 def fetch_gex_0dte() -> Tuple[List[Dict[str, object]], Dict[str, str]]:
-    """Baixa os 4 ativos do Yahoo em paralelo e grava o snapshot do dia. Retorna (linhas_ok, {ativo: erro})."""
+    """Baixa os 4 ativos do Yahoo em paralelo no máximo a cada 5 minutos e grava o snapshot do dia. Retorna (linhas_ok, {ativo: erro})."""
     now_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
     rows: List[Dict[str, object]] = []
     errors: Dict[str, str] = {}
@@ -1105,6 +1106,7 @@ def build_gex_intraday_figure(ativo: str, hist: pd.DataFrame) -> go.Figure:
 
 def render_gex_panel() -> None:
     st.subheader("GEX 0DTE · SPX · SPY · NDX · QQQ")
+    st.caption("Atualização automática da coleta GEX: a cada 5 minutos (cache de 300 segundos).")
     try:
         rows, errors = fetch_gex_0dte()
     except Exception:
