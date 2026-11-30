@@ -196,11 +196,9 @@ def calculate_risk_sentiment_score(
 
 
 def build_rss_contribution_figure(detail_df: pd.DataFrame) -> go.Figure:
-    """Gráfico horizontal com os 12 maiores contribuintes positivos e negativos do RSS_t."""
-    ordered = pd.concat([
-        detail_df.sort_values("Contrib. Pond.", ascending=False).head(6),
-        detail_df.sort_values("Contrib. Pond.", ascending=True).head(6),
-    ]).drop_duplicates(subset=["Ativo"]).sort_values("Contrib. Pond.", ascending=True)
+    """Gráfico horizontal com TODOS os ativos que entram no RSS_t, ordenados por contribuição."""
+    ordered = detail_df.sort_values("Contrib. Pond.", ascending=True)
+    n_assets = len(ordered)
 
     colors = [UP if v >= 0 else DOWN for v in ordered["Contrib. Pond."]]
     fig = go.Figure(
@@ -219,13 +217,22 @@ def build_rss_contribution_figure(detail_df: pd.DataFrame) -> go.Figure:
     )
     fig.add_vline(x=0, line_width=1, line_dash="dash", line_color="rgba(255,255,255,0.25)")
     fig.update_layout(
-        height=320,
+        height=max(320, 22 * n_assets + 70),
         template="plotly_dark",
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(255,255,255,0.02)",
         margin=dict(l=10, r=55, t=24, b=10),
         xaxis=dict(title="Contribuição Ponderada para RSS_t", gridcolor="rgba(255,255,255,0.06)"),
-        yaxis=dict(title=""),
+        yaxis=dict(
+            title="",
+            type="category",
+            categoryorder="array",
+            categoryarray=list(ordered["Ativo"]),
+            tickmode="array",
+            tickvals=list(ordered["Ativo"]),
+            ticktext=list(ordered["Ativo"]),
+            tickfont=dict(size=10),
+        ),
         font=dict(size=11),
     )
     return fig
