@@ -1,5 +1,5 @@
 from datetime import datetime, time
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
@@ -64,6 +64,18 @@ LABELS = {
     "DX-Y.NYB": "DXY (inv)",
     "IEF": "IEF (inv)",
     "SHY": "SHY (inv)",
+}
+
+# Pesos padrão w_i para o Risk Sentiment Score (RSS_t); demais ativos recebem 1.0
+DEFAULT_RSS_WEIGHTS: Dict[str, float] = {
+    "^GSPC": 1.50,
+    "^NDX": 1.50,
+    "^VIX": 1.50,
+    "DX-Y.NYB": 1.25,
+    "SPY": 1.25,
+    "QQQ": 1.25,
+    "HYG": 1.25,
+    "XLF": 1.25,
 }
 
 RSI_PERIOD = 14
@@ -136,10 +148,94 @@ def log_range_return(high: pd.Series, low: pd.Series) -> pd.Series:
         return np.log(rng / rng.shift(1))
 
 
+def calculate_risk_sentiment_score(
+    contributions: List[Tuple[str, float, float, float]],
+) -> Tuple[float, str, str, pd.DataFrame]:
+    """Calcula RSS_t = sum(w_i * (s_i * Z_i)) / sum(w_i).
+    Cada tupla em `contributions` é (ativo_label, z_raw, s_i, w_i).
+    """
+    valid = [
+        (asset, float(z_raw), float(s_i), float(w_i))
+        for asset, z_raw, s_i, w_i in contributions
+        if np.isfinite(z_raw) and np.isfinite(s_i) and np.isfinite(w_i) and w_i > 0
+    ]
+    if not valid:
+        return np.nan, "SEM DADOS", "#888888", pd.DataFrame()
+
+    weights = np.array([item[3] for item in valid], dtype=float)
+    signs = np.array([item[2] for item in valid], dtype=float)
+    z_raw_arr = np.array([item[1] for item in valid], dtype=float)
+    z_dir_arr = signs * z_raw_arr
+    total_w = float(weights.sum())
+    rss = float((weights * z_dir_arr).sum() / total_w)
+
+    if rss > 1.0:
+        regime, color = "RISK-ON FORTE", UP
+    elif rss >= 0.5:
+        regime, color = "RISK-ON MODERADO", UP
+    elif rss > -0.5:
+        regime, color = "NEUTRO / MISTO", AMBER
+    elif rss >= -1.0:
+        regime, color = "RISK-OFF MODERADO", DOWN
+    else:
+        regime, color = "RISK-OFF FORTE", DOWN
+
+    detail_df = pd.DataFrame([
+        {
+            "Ativo": item[0],
+            "s_i": int(item[2]),
+            "w_i": item[3],
+            "Z_raw": item[1],
+            "s_i * Z_i": item[2] * item[1],
+            "Contrib. Pond.": (item[3] * item[2] * item[1]) / total_w,
+        }
+        for item in valid
+    ]).sort_values("Contrib. Pond.", ascending=False)
+
+    return rss, regime, color, detail_df
+
+
+def build_rss_contribution_figure(detail_df: pd.DataFrame) -> go.Figure:
+    """Gráfico horizontal com os 12 maiores contribuintes positivos e negativos do RSS_t."""
+    ordered = pd.concat([
+        detail_df.sort_values("Contrib. Pond.", ascending=False).head(6),
+        detail_df.sort_values("Contrib. Pond.", ascending=True).head(6),
+    ]).drop_duplicates(subset=["Ativo"]).sort_values("Contrib. Pond.", ascending=True)
+
+    colors = [UP if v >= 0 else DOWN for v in ordered["Contrib. Pond."]]
+    fig = go.Figure(
+        go.Bar(
+            x=ordered["Contrib. Pond."],
+            y=ordered["Ativo"],
+            orientation="h",
+            marker=dict(color=colors),
+            text=[f"{v:+.4f}" for v in ordered["Contrib. Pond."]],
+            textposition="outside",
+            hovertemplate=(
+                "<b>%{y}</b><br>"
+                "Contribuição RSS: %{x:+.4f}<extra></extra>"
+            ),
+        )
+    )
+    fig.add_vline(x=0, line_width=1, line_dash="dash", line_color="rgba(255,255,255,0.25)")
+    fig.update_layout(
+        height=320,
+        template="plotly_dark",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(255,255,255,0.02)",
+        margin=dict(l=10, r=55, t=24, b=10),
+        xaxis=dict(title="Contribuição Ponderada para RSS_t", gridcolor="rgba(255,255,255,0.06)"),
+        yaxis=dict(title=""),
+        font=dict(size=11),
+    )
+    return fig
+
+
 def _is_ny_rth_open(now_ny: pd.Timestamp) -> bool:
     if now_ny.weekday() >= 5:
         return False
-    return RTH_OPEN_ET <= now_ny.time() <= RTH_CLOSE_ET
+    # CORREÇÃO: o pregão regular termina às 16:00 (última barra de 1m é 15:59).
+    return RTH_OPEN_ET <= now_ny.time() < RTH_CLOSE_ET
 
 
 def calculate_rth_anchored_vwap(
@@ -174,7 +270,8 @@ def calculate_rth_anchored_vwap(
     if d.empty:
         return np.nan, np.nan
 
-    rth_all = d[(d.index.time >= RTH_OPEN_ET) & (d.index.time <= RTH_CLOSE_ET)]
+    # CORREÇÃO: exclui a barra rotulada 16:00 (já é após o fechamento regular).
+    rth_all = d[(d.index.time >= RTH_OPEN_ET) & (d.index.time < RTH_CLOSE_ET)]
     if rth_all.empty:
         return np.nan, np.nan
 
@@ -221,11 +318,11 @@ def _extract_ticker_df(raw_data: pd.DataFrame, ticker: str, total_tickers: int) 
     return pd.DataFrame()
 
 
-def _normalize_tz(df: pd.DataFrame) -> pd.DataFrame:
+def _normalize_tz(df: pd.DataFrame, tz=TIMEZONE_BRT) -> pd.DataFrame:
     if df.index.tz is None:
-        df.index = df.index.tz_localize("UTC").tz_convert(TIMEZONE_BRT)
+        df.index = df.index.tz_localize("UTC").tz_convert(tz)
     else:
-        df.index = df.index.tz_convert(TIMEZONE_BRT)
+        df.index = df.index.tz_convert(tz)
     return df
 
 
@@ -260,7 +357,6 @@ def fetch_and_process_data(
             else pd.DataFrame()
         )
     except Exception as exc:
-        # Levantar (em vez de devolver {}) evita que a falha fique em cache por 25s.
         raise RuntimeError("Falha ao baixar dados do Yahoo Finance") from exc
 
     processed: Dict[str, pd.DataFrame] = {}
@@ -272,34 +368,39 @@ def fetch_and_process_data(
             is_inverted = ticker in INVERTED_TICKERS
             sign = -1.0 if is_inverted else 1.0
 
-            # --- Dados Diários: Variação Diária (ao vivo) e Z-Scores (só pregões completos) ---
             daily_change_pct = np.nan
-            z_ret, z_amp = np.nan, np.nan
+            z_raw, z_ret, z_amp = np.nan, np.nan, np.nan
             df_d = _extract_ticker_df(raw_daily, ticker, len(tickers))
             if not df_d.empty and "Close" in df_d.columns:
-                df_d = df_d.dropna(subset=["Close"])
+                df_d = df_d.dropna(subset=["Close"]).copy()
                 pct_live = df_d["Close"].pct_change() * 100.0
                 if len(pct_live.dropna()) >= 1:
                     daily_change_pct = float(pct_live.dropna().iloc[-1])
 
+                # CORREÇÃO: a data da barra diária é tratada como data de calendário,
+                # sem converter um índice naive de UTC para NY (o que deslocava a barra
+                # para o dia anterior e deixava o pregão parcial de hoje entrar no Z-Score).
                 df_z = df_d
                 if closed_only:
-                    idx = df_z.index.tz_localize(None) if df_z.index.tz is not None else df_z.index
+                    idx = df_d.index
+                    if idx.tz is not None:
+                        idx = idx.tz_convert(TIMEZONE_NY)
+                    session_dates = idx.tz_localize(None).normalize()
                     today_ny = now_ny.tz_localize(None).normalize()
-                    df_z = df_z[idx.normalize() < today_ny]
+                    df_z = df_d[session_dates < today_ny]
 
                 pct_z = df_z["Close"].pct_change() * 100.0
+                z_raw = zscore_last(pct_z)
                 z_ret = zscore_last(pct_z * sign)
                 if {"High", "Low"}.issubset(df_z.columns):
                     z_amp = zscore_last(log_range_return(df_z["High"], df_z["Low"]), Z_WINDOW)
 
-            # --- Intraday 5m: Preço vs SMA(20) ---
             above_sma20_5m = np.nan
             df_5m = _extract_ticker_df(raw_intraday_5m, ticker, len(tickers))
             if not df_5m.empty and "Close" in df_5m.columns:
                 df_5m = df_5m.dropna(subset=["Close"]).copy()
                 if not df_5m.empty:
-                    df_5m = _normalize_tz(df_5m)
+                    df_5m = _normalize_tz(df_5m, TIMEZONE_BRT)
                     if closed_only:
                         df_5m = df_5m[df_5m.index < now_brt.floor("5min")]
                     if len(df_5m) >= SMA_5M_PERIOD:
@@ -309,13 +410,11 @@ def fetch_and_process_data(
                             raw_above = bool(last_close_5m > sma20_5m)
                             above_sma20_5m = (not raw_above) if is_inverted else raw_above
 
-            # --- Intraday 1m: VWAP Ancorada na Abertura RTH (09:30 ET) ---
             df_1m = _extract_ticker_df(raw_intraday_1m, ticker, len(vwap_tickers))
             vwap_rth, above_vwap_rth = calculate_rth_anchored_vwap(
                 ticker, df_1m, now_ny=now_ny, closed_only=closed_only, is_inverted=is_inverted
             )
 
-            # --- Intraday 15m ---
             df = _extract_ticker_df(raw_intraday_15m, ticker, len(tickers))
             if df.empty or "Close" not in df.columns:
                 continue
@@ -323,7 +422,7 @@ def fetch_and_process_data(
             if df.empty:
                 continue
 
-            df = _normalize_tz(df)
+            df = _normalize_tz(df, TIMEZONE_BRT)
 
             if closed_only:
                 df = df[df.index < now_brt.floor("15min")]
@@ -344,6 +443,7 @@ def fetch_and_process_data(
             df["Above_SMA20_5m"] = above_sma20_5m
             df["VWAP_RTH"] = vwap_rth
             df["Above_VWAP_RTH"] = above_vwap_rth
+            df["Z_Raw_20d"] = z_raw
             df["Z_Score_20d"] = z_ret
             df["Z_Score_Amp_20d"] = z_amp
             processed[ticker] = df
@@ -356,7 +456,7 @@ def fetch_and_process_data(
 
 
 # ----------------------------------------------------------------------------
-# Painel de resumo (termômetro + cards de amplitude)
+# Painel de resumo (termômetro + RSS + cards de amplitude)
 # ----------------------------------------------------------------------------
 SUMMARY_CSS = """
 <style>
@@ -432,6 +532,7 @@ def render_summary_panel(
     sma5_up: int, sma5_down: int,
     vwap_up: int, vwap_down: int,
     z_pos: int, z_neg: int,
+    rss_value: float, rss_regime: str, rss_color: str,
 ) -> None:
     st.markdown(SUMMARY_CSS, unsafe_allow_html=True)
 
@@ -448,11 +549,15 @@ def render_summary_panel(
     score = float(np.mean(pcts)) if pcts else 50.0
     verdict, vcolor = _verdict(score)
     now = datetime.now(TIMEZONE_BRT).strftime("%H:%M:%S")
+    rss_txt = f"{rss_value:+.2f}" if np.isfinite(rss_value) else "–"
 
     hero = (
         '<div class="vm-hero"><div class="vm-hero-top">'
         '<div><div class="vm-kicker">Viés agregado do mercado</div>'
         f'<div class="vm-verdict" style="color:{vcolor}">{verdict}</div></div>'
+        f'<div style="text-align:center"><div class="vm-kicker">Risk Sentiment Score (RSS)</div>'
+        f'<div class="vm-score" style="color:{rss_color}">{rss_txt}'
+        f'<small style="display:block;font-size:.72rem;letter-spacing:.05em">{rss_regime}</small></div></div>'
         f'<div style="text-align:right"><div class="vm-kicker">Placar · atualizado {now} BRT</div>'
         f'<div class="vm-score" style="color:{vcolor}">{score:.0f}<small> / 100</small></div></div></div>'
         f'<div class="vm-gauge"><div class="vm-marker" style="left:{score:.1f}%"></div></div>'
@@ -519,10 +624,11 @@ def tick_config(x_labels: np.ndarray, n_ticks: int = 5):
 def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure:
     n = len(tickers)
     nrows = int(np.ceil(n / ncols))
+    v_spacing = 0.12 if nrows == 1 else min(0.08, 0.7 / (nrows - 1))
     fig = make_subplots(
         rows=nrows, cols=ncols,
         subplot_titles=[chart_title(t, data_map[t]) for t in tickers],
-        vertical_spacing=0.2 / nrows, horizontal_spacing=0.05,
+        vertical_spacing=v_spacing, horizontal_spacing=0.05,
     )
 
     for idx, ticker in enumerate(tickers):
@@ -599,7 +705,15 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
 # ----------------------------------------------------------------------------
 # Dashboard
 # ----------------------------------------------------------------------------
-def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_chart, ncols) -> None:
+def render_dashboard(
+    rsi_len: int,
+    ma_len: int,
+    include_extended: bool,
+    closed_only: bool,
+    candles_chart: int,
+    ncols: int,
+    rss_weights: Dict[str, float],
+) -> None:
     try:
         with st.spinner("Atualizando cotações..."):
             data_map = fetch_and_process_data(
@@ -610,6 +724,7 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
         return
 
     rows = []
+    rss_inputs = []
     acima_count = 0
     sma5m_above_count = 0
     sma5m_below_count = 0
@@ -652,9 +767,14 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
         daily_chg = float(last["Daily_Change_Pct"]) if pd.notna(last["Daily_Change_Pct"]) else np.nan
 
         z_val = float(last["Z_Score_20d"]) if pd.notna(last["Z_Score_20d"]) else np.nan
+        z_raw_val = float(last["Z_Raw_20d"]) if pd.notna(last["Z_Raw_20d"]) else np.nan
         if pd.notna(z_val):
             z_pos += z_val > 0
             z_neg += z_val < 0
+        if pd.notna(z_raw_val):
+            s_i = -1.0 if ticker in INVERTED_TICKERS else 1.0
+            w_i = float(rss_weights.get(ticker, 1.0))
+            rss_inputs.append((label(ticker), z_raw_val, s_i, w_i))
         z_amp = float(last["Z_Score_Amp_20d"]) if pd.notna(last["Z_Score_Amp_20d"]) else np.nan
 
         if is_above and not was_above:
@@ -684,13 +804,37 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
 
     summary_df = pd.DataFrame(rows)
     total = len(summary_df)
+    rss_val, rss_regime, rss_color, rss_detail_df = calculate_risk_sentiment_score(rss_inputs)
 
     render_summary_panel(
         int(acima_count), int(total),
         int(sma5m_above_count), int(sma5m_below_count),
         int(vwap_above_count), int(vwap_below_count),
         int(z_pos), int(z_neg),
+        rss_val, rss_regime, rss_color,
     )
+
+    if not rss_detail_df.empty:
+        with st.expander("Detalhe e Contribuição do Risk Sentiment Score (RSS_t)"):
+            col_chart, col_tbl = st.columns([1.15, 1.0])
+            with col_chart:
+                stretch(
+                    st.plotly_chart,
+                    build_rss_contribution_figure(rss_detail_df),
+                    key="chart_rss_contrib",
+                    config={"displayModeBar": False},
+                )
+            with col_tbl:
+                stretch(
+                    st.dataframe,
+                    rss_detail_df.style.format({
+                        "w_i": "{:.2f}",
+                        "Z_raw": "{:+.2f}",
+                        "s_i * Z_i": "{:+.2f}",
+                        "Contrib. Pond.": "{:+.4f}",
+                    }),
+                    hide_index=True,
+                )
 
     missing = [label(t) for t in TICKERS if t not in data_map]
     if missing:
@@ -745,7 +889,7 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
     st.caption(
         "VWAP RTH (1m) ancorada em 09:30 ET calculada apenas para ETFs e Ações com volume positivo "
         "(Forex, índices e ativos sem volume confiável exibem '-'). "
-        "VIX, DXY, IEF e SHY usam leitura invertida nos indicadores de viés. "
+        "VIX, DXY, IEF e SHY usam leitura invertida nos indicadores de viés e no RSS_t. "
         "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores"
         + (" (apenas pregões completos)." if closed_only else " (inclui o dia em andamento).")
     )
@@ -775,10 +919,39 @@ def main() -> None:
         candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=78)
         ncols = st.slider("Colunas de gráficos", min_value=2, max_value=4, value=3)
 
+        st.header("Pesos RSS_t (w_i)")
+        weight_mode = st.radio(
+            "Esquema de pesos",
+            options=["Ponderado (padrão)", "Pesos iguais (1.0)", "Ajuste manual"],
+            index=0,
+        )
+
+        rss_weights: Dict[str, float] = {t: 1.0 for t in TICKERS}
+        if weight_mode == "Ponderado (padrão)":
+            rss_weights.update(DEFAULT_RSS_WEIGHTS)
+        elif weight_mode == "Ajuste manual":
+            rss_weights.update(DEFAULT_RSS_WEIGHTS)
+            for key_t in ["^GSPC", "^NDX", "^VIX", "DX-Y.NYB", "HYG", "XLF"]:
+                rss_weights[key_t] = st.number_input(
+                    f"Peso {label(key_t)}",
+                    min_value=0.0,
+                    max_value=5.0,
+                    step=0.25,
+                    value=float(rss_weights[key_t]),
+                )
+
         if stretch(st.button, "Atualizar Agora"):
             st.cache_data.clear()
 
-    args = (int(rsi_len), int(ma_len), include_extended, closed_only, candles_chart, ncols)
+    args = (
+        int(rsi_len),
+        int(ma_len),
+        include_extended,
+        closed_only,
+        candles_chart,
+        ncols,
+        rss_weights,
+    )
 
     if auto_refresh:
         @st.fragment(run_every=30)
