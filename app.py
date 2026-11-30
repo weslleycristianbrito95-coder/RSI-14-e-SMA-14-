@@ -1101,7 +1101,62 @@ def build_gex_intraday_figure(ativo: str, hist: pd.DataFrame) -> go.Figure:
     return fig
 
 
-def render_gex_panel() -> None:
+def check_gex_wall_alerts(rows: List[Dict[str, object]], tolerance_pct: float) -> None:
+    """Avisa uma vez quando SPY/QQQ toca ou cruza uma Call Wall/Put Wall.
+
+    O alerta rearma depois que o preço se afasta da parede por 2x a tolerância.
+    O estado fica na sessão atual do Streamlit.
+    """
+    if "gex_wall_alert_armed" not in st.session_state:
+        st.session_state.gex_wall_alert_armed = {}
+    if "gex_wall_last_spot" not in st.session_state:
+        st.session_state.gex_wall_last_spot = {}
+
+    alerts: List[str] = []
+    tolerance = max(float(tolerance_pct), 0.0) / 100.0
+    for row in rows:
+        ativo = str(row.get("Ativo", ""))
+        if ativo not in GEX_ASSETS:
+            continue
+        try:
+            spot = float(row["Spot"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        previous = st.session_state.gex_wall_last_spot.get(ativo)
+
+        for wall_name, label_name, direction in (
+            ("Call_Wall", "Call Wall", "up"),
+            ("Put_Wall", "Put Wall", "down"),
+        ):
+            wall = row.get(wall_name)
+            if wall is None or pd.isna(wall) or float(wall) <= 0:
+                continue
+            wall = float(wall)
+            key = f"{ativo}:{wall_name}"
+            armed = st.session_state.gex_wall_alert_armed.get(key, True)
+            distance_pct = abs(spot - wall) / wall * 100.0
+            touched = distance_pct <= float(tolerance_pct)
+            crossed = previous is not None and (
+                (direction == "up" and float(previous) < wall <= spot)
+                or (direction == "down" and float(previous) > wall >= spot)
+            )
+
+            if armed and (touched or crossed):
+                msg = f"{ativo} chegou à {label_name} em {wall:,.2f} (spot: {spot:,.2f})"
+                alerts.append(msg)
+                st.session_state.gex_wall_alert_armed[key] = False
+            elif not armed and distance_pct > float(tolerance_pct) * 2.0:
+                st.session_state.gex_wall_alert_armed[key] = True
+
+        st.session_state.gex_wall_last_spot[ativo] = spot
+
+    for msg in alerts:
+        st.toast(msg, icon="🚨")
+    if alerts:
+        st.warning("🚨 **ALERTA DE GEX — parede atingida**\n\n" + "\n\n".join(alerts))
+
+
+def render_gex_panel(tolerance_pct: float = 0.15) -> None:
     st.subheader("GEX 0DTE · SPY · QQQ")
     try:
         rows, errors = fetch_gex_0dte()
@@ -1109,6 +1164,7 @@ def render_gex_panel() -> None:
         st.warning("Não foi possível obter os dados do Yahoo Finance agora.")
         return
 
+    check_gex_wall_alerts(rows, tolerance_pct)
     today_occ = datetime.now(TIMEZONE_NY).strftime("%y%m%d")
     hist = {a: gex_history_today(a, today_occ) for a in GEX_ASSETS}
     by_asset = {str(r["Ativo"]): r for r in rows}
@@ -1190,6 +1246,7 @@ def render_dashboard(
     ncols: int,
     rss_weights: Dict[str, float],
     show_gex: bool = True,
+    gex_alert_tolerance_pct: float = 0.15,
 ) -> None:
     try:
         with st.spinner("Atualizando cotações..."):
@@ -1324,7 +1381,7 @@ def render_dashboard(
                 )
 
     if show_gex:
-        render_gex_panel()
+        render_gex_panel(gex_alert_tolerance_pct)
 
     missing = [label(t) for t in TICKERS if t not in data_map]
     if missing:
@@ -1407,6 +1464,11 @@ def main() -> None:
         closed_only = st.checkbox("Somente candles fechados (sem repaint)", value=True)
         auto_refresh = st.checkbox("Auto-atualizar (30s)", value=True)
         show_gex = st.checkbox("Mostrar GEX 0DTE (Yahoo)", value=True)
+        gex_alert_tolerance_pct = st.slider(
+            "Alerta ao chegar na Wall (distância %)",
+            min_value=0.0, max_value=1.0, value=0.15, step=0.05,
+            help="Dispara quando o preço ficar dentro desta distância da Call Wall/Put Wall ou cruzar o nível entre atualizações.",
+        )
         candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=78)
         ncols = st.slider("Colunas de gráficos", min_value=2, max_value=4, value=3)
 
@@ -1443,6 +1505,7 @@ def main() -> None:
         ncols,
         rss_weights,
         show_gex,
+        float(gex_alert_tolerance_pct),
     )
 
     if auto_refresh:
