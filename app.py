@@ -1,4 +1,5 @@
 import html
+import time as _time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time
 from typing import Dict, List, Optional, Tuple
@@ -768,6 +769,17 @@ GEX_ASSETS: Dict[str, Dict[str, object]] = {
     "QQQ": {"url": "https://cdn.cboe.com/api/global/delayed_quotes/options/QQQ.json", "roots": {"QQQ"}},
 }
 GEX_CONTRACT_MULTIPLIER = 100
+# Cabeçalhos de navegador: o CDN da Cboe pode recusar requisições com cara de script.
+GEX_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.cboe.com/",
+    "Origin": "https://www.cboe.com",
+}
 
 
 def _gex_today_ny() -> str:
@@ -818,10 +830,18 @@ def compute_gex_0dte(ativo: str, payload: dict, today: str) -> Dict[str, object]
 
 
 def _fetch_gex_one(ativo: str, today: str) -> Dict[str, object]:
-    cfg = GEX_ASSETS[ativo]
-    resp = requests.get(str(cfg["url"]), headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
-    resp.raise_for_status()
-    return compute_gex_0dte(ativo, resp.json(), today)
+    url = str(GEX_ASSETS[ativo]["url"])
+    for attempt in range(3):
+        resp = requests.get(url, headers=GEX_HEADERS, timeout=20)
+        # 429/5xx são transitórios: tenta de novo. 403 é bloqueio e falha na hora.
+        if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+            _time.sleep(1.5 * (attempt + 1))
+            continue
+        if resp.status_code >= 400:
+            # resp.url mostra o endereço final (após redirecionamentos), útil para diagnosticar bloqueio
+            raise RuntimeError(f"HTTP {resp.status_code} em {resp.url}")
+        return compute_gex_0dte(ativo, resp.json(), today)
+    raise RuntimeError("Sem resposta da Cboe")
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -836,7 +856,7 @@ def fetch_gex_0dte() -> Tuple[List[Dict[str, object]], Dict[str, str]]:
             try:
                 rows.append(fut.result())
             except Exception as exc:
-                errors[ativo] = f"{type(exc).__name__}: {str(exc)[:60]}"
+                errors[ativo] = str(exc)[:140]
     return rows, errors
 
 
