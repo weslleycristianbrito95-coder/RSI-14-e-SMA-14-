@@ -135,6 +135,8 @@ def zscore_last(series: pd.Series, window: int = Z_WINDOW) -> float:
     if len(s) < window + 1:
         return np.nan
     base = s.iloc[-(window + 1):-1]
+    if len(base) != window:
+        return np.nan
     sd = base.std(ddof=1)
     if not np.isfinite(sd) or sd <= 0:
         return np.nan
@@ -164,7 +166,8 @@ def calculate_risk_sentiment_score(
 
     weights = np.array([item[3] for item in valid], dtype=float)
     z_signed = np.array([item[2] * item[1] for item in valid], dtype=float)
-    rss = float((weights * z_signed).sum() / weights.sum())
+    total_w = float(weights.sum())
+    rss = float((weights * z_signed).sum() / total_w)
 
     if rss > 1.0:
         regime, color = "RISK-ON FORTE", UP
@@ -177,7 +180,6 @@ def calculate_risk_sentiment_score(
     else:
         regime, color = "RISK-OFF FORTE", DOWN
 
-    total_w = weights.sum()
     detail_df = pd.DataFrame([
         {
             "Ativo": item[0],
@@ -319,18 +321,4 @@ def fetch_and_process_data(
     except Exception as exc:
         raise RuntimeError("Falha ao baixar dados do Yahoo Finance") from exc
 
-    processed: Dict[str, pd.DataFrame] = {}
-    now_brt = pd.Timestamp.now(tz=TIMEZONE_BRT)
-    now_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
-
-    for ticker in tickers:
-        try:
-            is_inverted = ticker in INVERTED_TICKERS
-            sign = -1.0 if is_inverted else 1.0
-
-            # --- Dados Diários: Variação Diária e Z-Scores de 19 retornos anteriores ---
-            daily_change_pct = np.nan
-            z_ret_raw, z_ret_dir, z_amp = np.nan, np.nan, np.nan
-            df_d = _extract_ticker_df(raw_daily, ticker, len(tickers))
-            if not df_d.empty and "Close" in df_d.columns:
-                df_d = df_d.dropna(subset=["Close"])
+    processed: Dict[str, pd.DataFrame]
