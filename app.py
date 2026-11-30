@@ -232,11 +232,21 @@ def build_rss_contribution_figure(
             y=ordered["Ativo"],
             orientation="h",
             marker=dict(color=colors),
-            text=[f"{v:+.4f}" for v in ordered[value_col]],
+            text=[
+                f"{c:+.4f}  ·  Z {z:+.2f}"
+                for c, z in zip(ordered[value_col], ordered["s_i * Z_i"])
+            ],
             textposition="outside",
+            cliponaxis=False,
+            customdata=np.column_stack([
+                ordered["s_i * Z_i"], ordered["Z_raw"], ordered["w_i"],
+            ]),
             hovertemplate=(
                 "<b>%{y}</b><br>"
-                "Contribuição RSS: %{x:+.4f}<extra></extra>"
+                "Contribuição RSS: %{x:+.4f}<br>"
+                "Z direcional (s_i·Z): %{customdata[0]:+.2f}<br>"
+                "Z bruto: %{customdata[1]:+.2f}<br>"
+                "Peso w_i: %{customdata[2]:.2f}<extra></extra>"
             ),
         )
     )
@@ -246,7 +256,7 @@ def build_rss_contribution_figure(
         template="plotly_dark",
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(255,255,255,0.02)",
-        margin=dict(l=10, r=55, t=24, b=10),
+        margin=dict(l=10, r=120, t=24, b=10),
         xaxis=dict(title=axis_title, gridcolor="rgba(255,255,255,0.06)"),
         yaxis=dict(
             title="",
