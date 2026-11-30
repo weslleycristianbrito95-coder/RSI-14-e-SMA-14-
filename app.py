@@ -763,11 +763,9 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
 # ----------------------------------------------------------------------------
 # yf = ticker no Yahoo; roots = prefixos OCC aceitos para 0DTE (SPXW e NDXP liquidam no fechamento, PM-settled)
 GEX_ASSETS: Dict[str, Dict[str, object]] = {
-    # Alguns provedores podem expor o índice com root padrão ou weekly.
-    # A data OCC continua sendo validada separadamente.
-    "SPX": {"yf": "^SPX", "roots": {"SPXW", "SPX"}},
+    "SPX": {"yf": "^SPX", "roots": {"SPXW"}},
     "SPY": {"yf": "SPY", "roots": {"SPY"}},
-    "NDX": {"yf": "^NDX", "roots": {"NDXP", "NDX"}},
+    "NDX": {"yf": "^NDX", "roots": {"NDXP"}},
     "QQQ": {"yf": "QQQ", "roots": {"QQQ"}},
 }
 GEX_CONTRACT_MULTIPLIER = 100
@@ -776,7 +774,6 @@ GEX_RISK_FREE = 0.04        # taxa livre de risco anual (efeito desprezível em 
 GEX_DIV_YIELD = 0.0         # dividend yield contínuo
 GEX_MIN_T_MINUTES = 15      # piso de tempo até o fechamento (evita gamma explosivo perto das 16:00)
 GEX_MIN_IV = 0.01           # IVs abaixo de 1% são tratadas como lixo do Yahoo e ignoradas
-GEX_REFRESH_SECONDS = 5 * 60  # intervalo de atualização da coleta GEX (5 minutos)
 GEX_HISTORY_BUCKET_MIN = 5  # tamanho do bloco de tempo do GEX acumulado do dia
 GEX_HISTORY_FILE = Path(__file__).with_name("gex_0dte_historico.csv")
 GEX_HISTORY_COLS = ["Data_NY", "Bucket_NY", "Ativo", "Spot", "Call_GEX", "Put_GEX", "Net_GEX", "Contratos"]
@@ -802,14 +799,11 @@ def compute_gex_0dte(
     today_occ: str,
     now_ny: pd.Timestamp,
 ) -> Dict[str, object]:
-    """Calcula o GEX 0DTE e mantém diagnóstico dos filtros da cadeia recebida.
-
-    O cálculo usa gamma Black-Scholes e a convenção deste dashboard:
-    GEX = gamma * OI * volume * multiplicador * spot² * 0,01.
-    Calls positivas e puts negativas. Contratos sem IV, OI ou volume válidos
-    são excluídos, mas a quantidade eliminada em cada etapa é reportada.
+    """Call/Put/Net GEX das opções que vencem hoje, a partir da cadeia do Yahoo Finance.
+    gamma = Black-Scholes com a IV do Yahoo; GEX = gamma * OI * volume * 100 * spot^2 * 0,01
+    (calls somam, puts subtraem).
     """
-    roots = set(GEX_ASSETS[ativo]["roots"])
+    roots = GEX_ASSETS[ativo]["roots"]
     cols = ["contractSymbol", "strike", "volume", "openInterest", "impliedVolatility"]
     frames = []
     for tipo, df in (("C", calls), ("P", puts)):
@@ -818,46 +812,27 @@ def compute_gex_0dte(
             d0["tipo"] = tipo
             frames.append(d0)
     d = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=cols + ["tipo"])
-    recebidos = len(d)
 
-    # Símbolo OCC: ROOT + YYMMDD + C/P + strike (8 dígitos).
-    # Aceita roots configurados e tolera espaços à direita no root.
     if not d.empty:
-        sym = d["contractSymbol"].astype(str).str.strip()
-        root = sym.str[:-15].str.strip()
-        expiry = sym.str[-15:-9]
-        occ_valid = sym.str[-9:-8].isin(["C", "P"]) & sym.str[-8:].str.fullmatch(r"\d{8}")
-        d = d[root.isin(roots) & (expiry == today_occ) & occ_valid].copy()
-    apos_ativo_data = len(d)
-
+        sym = d["contractSymbol"].astype(str)
+        # Formato OCC: ROOT + YYMMDD + C/P + strike*1000 (8 dígitos)
+        d = d[sym.str[:-15].isin(roots) & (sym.str[-15:-9] == today_occ)].copy()
     for c in ("strike", "volume", "openInterest", "impliedVolatility"):
         d[c] = pd.to_numeric(d[c], errors="coerce")
     d = d.dropna(subset=["strike"])
-    d["volume"] = d["volume"].fillna(0.0)
-    d["openInterest"] = d["openInterest"].fillna(0.0)
-    d["impliedVolatility"] = d["impliedVolatility"].fillna(0.0)
-
-    valid_strike = d["strike"] > 0
-    valid_iv = d["impliedVolatility"] >= GEX_MIN_IV
-    valid_oi = d["openInterest"] > 0
-    valid_volume = d["volume"] > 0
-    diagnostico = {
-        "Recebidos": int(recebidos),
-        "Ativo_Data": int(apos_ativo_data),
-        "Strike_Valido": int(valid_strike.sum()),
-        "IV_Valida": int((valid_strike & valid_iv).sum()),
-        "OI_Positivo": int((valid_strike & valid_iv & valid_oi).sum()),
-        "Volume_Positivo": int((valid_strike & valid_iv & valid_oi & valid_volume).sum()),
-    }
-    d = d[valid_strike & valid_iv & valid_oi & valid_volume].copy()
+    d[["volume", "openInterest", "impliedVolatility"]] = d[["volume", "openInterest", "impliedVolatility"]].fillna(0.0)
+    d = d[
+        (d["strike"] > 0) & (d["volume"] > 0) & (d["openInterest"] > 0) & (d["impliedVolatility"] >= GEX_MIN_IV)
+    ].copy()
 
     call_gex = put_gex = 0.0
     profile = _empty_profile()
     call_wall = put_wall = None
-    if not d.empty and np.isfinite(spot) and spot > 0:
+    if not d.empty:
         close = now_ny.normalize() + pd.Timedelta(hours=16)
         secs = max((close - now_ny).total_seconds(), GEX_MIN_T_MINUTES * 60.0)
         t = secs / (365.0 * 24.0 * 3600.0)
+
         gamma = bs_gamma(
             spot, d["strike"].to_numpy(float), d["impliedVolatility"].to_numpy(float),
             t, GEX_RISK_FREE, GEX_DIV_YIELD,
@@ -866,6 +841,7 @@ def compute_gex_0dte(
             * GEX_CONTRACT_MULTIPLIER * spot**2 * 0.01
         d["signed"] = np.where(d["tipo"] == "C", gex, -gex)
         d = d[np.isfinite(d["signed"])]
+
         call_gex = float(d.loc[d["tipo"] == "C", "signed"].sum())
         put_gex = float(d.loc[d["tipo"] == "P", "signed"].sum())
         piv = d.pivot_table(index="strike", columns="tipo", values="signed", aggfunc="sum", fill_value=0.0)
@@ -881,27 +857,11 @@ def compute_gex_0dte(
         if profile["Put_GEX"].min() < 0:
             put_wall = float(profile.loc[profile["Put_GEX"].idxmin(), "Strike"])
 
-    if recebidos == 0:
-        status = "provedor não retornou contratos na cadeia"
-    elif apos_ativo_data == 0:
-        status = f"nenhum símbolo compatível com root/data OCC {today_occ}"
-    elif diagnostico["IV_Valida"] == 0:
-        status = "contratos encontrados, mas sem IV válida"
-    elif diagnostico["OI_Positivo"] == 0:
-        status = "contratos com IV, mas sem Open Interest positivo"
-    elif diagnostico["Volume_Positivo"] == 0:
-        status = "contratos com IV/OI, mas sem volume positivo"
-    elif d.empty:
-        status = "nenhum contrato passou pela validação final"
-    else:
-        status = "OK"
-
     return {
         "Ativo": ativo, "Spot": float(spot),
         "Call_GEX": call_gex, "Put_GEX": put_gex, "Net_GEX": call_gex + put_gex,
         "Call_Wall": call_wall, "Put_Wall": put_wall,
         "Contratos": int(len(d)), "Data_NY": today_occ, "Perfil": profile,
-        "Diagnostico": diagnostico, "Status_Dados": status,
     }
 
 
@@ -984,9 +944,9 @@ def gex_history_today(ativo: str, today_occ: str) -> pd.DataFrame:
     return d
 
 
-@st.cache_data(ttl=GEX_REFRESH_SECONDS, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def fetch_gex_0dte() -> Tuple[List[Dict[str, object]], Dict[str, str]]:
-    """Baixa os 4 ativos do Yahoo em paralelo no máximo a cada 5 minutos e grava o snapshot do dia. Retorna (linhas_ok, {ativo: erro})."""
+    """Baixa os 4 ativos do Yahoo em paralelo e grava o snapshot do dia. Retorna (linhas_ok, {ativo: erro})."""
     now_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
     rows: List[Dict[str, object]] = []
     errors: Dict[str, str] = {}
@@ -1032,17 +992,9 @@ def _gex_card(
             f'<div class="vm-legend"><span>{html.escape(err or "sem resposta")}</span></div></div>'
         )
     if int(row["Contratos"]) == 0:
-        diag = row.get("Diagnostico", {}) or {}
-        reason = html.escape(str(row.get("Status_Dados", "sem contratos válidos")))
-        counts = (
-            f"Recebidos {diag.get('Recebidos', 0)} · OCC/data {diag.get('Ativo_Data', 0)} · "
-            f"IV {diag.get('IV_Valida', 0)} · OI {diag.get('OI_Positivo', 0)} · "
-            f"Volume {diag.get('Volume_Positivo', 0)}"
-        )
         return (
-            head + f'<div class="vm-card-sub">{reason}</div>'
-            '<div class="vm-pct" style="color:#888888">–</div>'
-            f'<div class="vm-legend"><span>{html.escape(counts)}</span></div></div>'
+            head + '<div class="vm-card-sub">Sem opções 0DTE com IV, OI e volume hoje</div>'
+            '<div class="vm-pct" style="color:#888888">–</div></div>'
         )
 
     call, put, net = float(row["Call_GEX"]), float(row["Put_GEX"]), float(row["Net_GEX"])
@@ -1153,7 +1105,6 @@ def build_gex_intraday_figure(ativo: str, hist: pd.DataFrame) -> go.Figure:
 
 def render_gex_panel() -> None:
     st.subheader("GEX 0DTE · SPX · SPY · NDX · QQQ")
-    st.caption("Atualização automática da coleta GEX: a cada 5 minutos (cache de 300 segundos).")
     try:
         rows, errors = fetch_gex_0dte()
     except Exception:
@@ -1215,29 +1166,11 @@ def render_gex_panel() -> None:
                 hide_index=True,
             )
 
-    # Diagnóstico da cadeia: permite distinguir ausência de expiração de filtros excessivos.
-    if rows:
-        diag_rows = []
-        for r in rows:
-            diag = r.get("Diagnostico", {}) or {}
-            diag_rows.append({
-                "Ativo": r["Ativo"],
-                "Status": r.get("Status_Dados", ""),
-                "Recebidos": diag.get("Recebidos", 0),
-                "OCC/Data": diag.get("Ativo_Data", 0),
-                "IV válida": diag.get("IV_Valida", 0),
-                "OI positivo": diag.get("OI_Positivo", 0),
-                "Volume positivo": diag.get("Volume_Positivo", 0),
-                "Usados no GEX": r.get("Contratos", 0),
-            })
-        with st.expander("Diagnóstico da cadeia de opções (por que contratos foram descartados)"):
-            stretch(st.dataframe, pd.DataFrame(diag_rows), hide_index=True)
-
     st.caption(
         "Fonte: cadeia de opções do Yahoo Finance (yfinance, com atraso), apenas contratos que vencem hoje "
         "(data de Nova York). O Yahoo não fornece gamma: ele é calculado por Black-Scholes com a IV do Yahoo "
         f"(r = {GEX_RISK_FREE:.0%}, q = {GEX_DIV_YIELD:.0%}, tempo mínimo até o fechamento de {GEX_MIN_T_MINUTES} min; "
-        f"IV < {GEX_MIN_IV:.0%} é ignorada; contratos sem OI ou volume positivos também são excluídos. "
+        f"IV < {GEX_MIN_IV:.0%} é ignorada). "
         "GEX = gamma × OI × volume × 100 × spot² × 0,01; calls positivas e puts negativas. "
         "Call Wall = strike com maior Call GEX; Put Wall = strike com maior |Put GEX|. "
         f"Acumulado do dia = soma corrida do Net GEX, uma leitura por bloco de {GEX_HISTORY_BUCKET_MIN} min, "
