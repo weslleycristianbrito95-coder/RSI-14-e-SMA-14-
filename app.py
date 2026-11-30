@@ -761,10 +761,9 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
 # ----------------------------------------------------------------------------
 # GEX 0DTE (Yahoo Finance + Black-Scholes)
 # ----------------------------------------------------------------------------
-# yf = ticker no Yahoo; roots = prefixos OCC aceitos para 0DTE (SPXW e NDXP liquidam no fechamento, PM-settled)
-GEX_ASSETS: Dict[str, Dict[str, object]] =
+# Ativos considerados no GEX 0DTE: SPY e QQQ.
+GEX_ASSETS: Dict[str, Dict[str, object]] = {
     "SPY": {"yf": "SPY", "roots": {"SPY"}},
-  
     "QQQ": {"yf": "QQQ", "roots": {"QQQ"}},
 }
 GEX_CONTRACT_MULTIPLIER = 100
@@ -1103,7 +1102,7 @@ def build_gex_intraday_figure(ativo: str, hist: pd.DataFrame) -> go.Figure:
 
 
 def render_gex_panel() -> None:
-    st.subheader("GEX 0DTE · SPX · SPY · NDX · QQQ")
+    st.subheader("GEX 0DTE · SPY · QQQ")
     try:
         rows, errors = fetch_gex_0dte()
     except Exception:
