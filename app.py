@@ -80,7 +80,7 @@ DEFAULT_RSS_WEIGHTS: Dict[str, float] = {
 
 RSI_PERIOD = 14
 RSI_MA_PERIOD = 20
-SMA_5M_PERIOD = 20
+EMA_30M_PERIOD = 8
 Z_WINDOW = 20
 RTH_OPEN_ET = time(9, 30)
 RTH_CLOSE_ET = time(16, 0)
@@ -344,8 +344,8 @@ def fetch_and_process_data(
             tickers=list(tickers), period="10d", interval="15m",
             group_by="ticker", prepost=include_extended, threads=True, progress=False, auto_adjust=False,
         )
-        raw_intraday_5m = yf.download(
-            tickers=list(tickers), period="2d", interval="5m",
+        raw_intraday_30m = yf.download(
+            tickers=list(tickers), period="10d", interval="30m",
             group_by="ticker", prepost=include_extended, threads=True, progress=False, auto_adjust=False,
         )
         raw_intraday_1m = (
@@ -395,20 +395,25 @@ def fetch_and_process_data(
                 if {"High", "Low"}.issubset(df_z.columns):
                     z_amp = zscore_last(log_range_return(df_z["High"], df_z["Low"]), Z_WINDOW)
 
-            above_sma20_5m = np.nan
-            df_5m = _extract_ticker_df(raw_intraday_5m, ticker, len(tickers))
-            if not df_5m.empty and "Close" in df_5m.columns:
-                df_5m = df_5m.dropna(subset=["Close"]).copy()
-                if not df_5m.empty:
-                    df_5m = _normalize_tz(df_5m, TIMEZONE_BRT)
+            above_ema8_30m = np.nan
+            df_30m = _extract_ticker_df(raw_intraday_30m, ticker, len(tickers))
+            if not df_30m.empty and "Close" in df_30m.columns:
+                df_30m = df_30m.dropna(subset=["Close"]).copy()
+                if not df_30m.empty:
+                    df_30m = _normalize_tz(df_30m, TIMEZONE_BRT)
                     if closed_only:
-                        df_5m = df_5m[df_5m.index < now_brt.floor("5min")]
-                    if len(df_5m) >= SMA_5M_PERIOD:
-                        sma20_5m = df_5m["Close"].rolling(window=SMA_5M_PERIOD).mean().iloc[-1]
-                        last_close_5m = df_5m["Close"].iloc[-1]
-                        if pd.notna(sma20_5m) and pd.notna(last_close_5m):
-                            raw_above = bool(last_close_5m > sma20_5m)
-                            above_sma20_5m = (not raw_above) if is_inverted else raw_above
+                        df_30m = df_30m[df_30m.index < now_brt.floor("30min")]
+                    if len(df_30m) >= EMA_30M_PERIOD:
+                        ema8_30m = (
+                            df_30m["Close"]
+                            .ewm(span=EMA_30M_PERIOD, adjust=False, min_periods=EMA_30M_PERIOD)
+                            .mean()
+                            .iloc[-1]
+                        )
+                        last_close_30m = df_30m["Close"].iloc[-1]
+                        if pd.notna(ema8_30m) and pd.notna(last_close_30m):
+                            raw_above = bool(last_close_30m > ema8_30m)
+                            above_ema8_30m = (not raw_above) if is_inverted else raw_above
 
             df_1m = _extract_ticker_df(raw_intraday_1m, ticker, len(vwap_tickers))
             vwap_rth, above_vwap_rth = calculate_rth_anchored_vwap(
@@ -440,7 +445,7 @@ def fetch_and_process_data(
             df["Spread"] = df["RSI"] - df["RSI_MA"]
             df["Acima_Media"] = df["RSI"] > df["RSI_MA"]
             df["Daily_Change_Pct"] = daily_change_pct
-            df["Above_SMA20_5m"] = above_sma20_5m
+            df["Above_EMA8_30m"] = above_ema8_30m
             df["VWAP_RTH"] = vwap_rth
             df["Above_VWAP_RTH"] = above_vwap_rth
             df["Z_Raw_20d"] = z_raw
@@ -529,7 +534,7 @@ def _breadth_card(title: str, subtitle: str, up: int, down: int, up_lbl="Acima",
 
 def render_summary_panel(
     acima_15m: int, total_15m: int,
-    sma5_up: int, sma5_down: int,
+    ema30_up: int, ema30_down: int,
     vwap_up: int, vwap_down: int,
     z_pos: int, z_neg: int,
     rss_value: float, rss_regime: str, rss_color: str,
@@ -539,8 +544,8 @@ def render_summary_panel(
     pcts = []
     if total_15m:
         pcts.append(acima_15m / total_15m * 100.0)
-    if sma5_up + sma5_down:
-        pcts.append(sma5_up / (sma5_up + sma5_down) * 100.0)
+    if ema30_up + ema30_down:
+        pcts.append(ema30_up / (ema30_up + ema30_down) * 100.0)
     if vwap_up + vwap_down:
         pcts.append(vwap_up / (vwap_up + vwap_down) * 100.0)
     if z_pos + z_neg:
@@ -571,7 +576,7 @@ def render_summary_panel(
         unsafe_allow_html=True,
     )
     c2.markdown(
-        _breadth_card("Preço vs SMA 20 · 5m", "Fechamento acima da SMA", sma5_up, sma5_down),
+        _breadth_card("Preço vs EMA 8 · 30m", "Fechamento acima da EMA", ema30_up, ema30_down),
         unsafe_allow_html=True,
     )
     c3.markdown(
@@ -726,8 +731,8 @@ def render_dashboard(
     rows = []
     rss_inputs = []
     acima_count = 0
-    sma5m_above_count = 0
-    sma5m_below_count = 0
+    ema30m_above_count = 0
+    ema30m_below_count = 0
     vwap_above_count = 0
     vwap_below_count = 0
     z_pos, z_neg = 0, 0
@@ -741,16 +746,16 @@ def render_dashboard(
         is_above, was_above = bool(last["Acima_Media"]), bool(prev["Acima_Media"])
         acima_count += is_above
 
-        above_5m = last["Above_SMA20_5m"]
-        if pd.notna(above_5m):
-            if bool(above_5m):
-                sma5m_above_count += 1
-                sma5m_status = "ACIMA"
+        above_30m = last["Above_EMA8_30m"]
+        if pd.notna(above_30m):
+            if bool(above_30m):
+                ema30m_above_count += 1
+                ema30m_status = "ACIMA"
             else:
-                sma5m_below_count += 1
-                sma5m_status = "ABAIXO"
+                ema30m_below_count += 1
+                ema30m_status = "ABAIXO"
         else:
-            sma5m_status = "-"
+            ema30m_status = "-"
 
         vwap_val = float(last["VWAP_RTH"]) if pd.notna(last["VWAP_RTH"]) else np.nan
         above_vwap = last["Above_VWAP_RTH"]
@@ -795,7 +800,7 @@ def render_dashboard(
             rsi_col: float(last["RSI"]),
             ma_col: float(last["RSI_MA"]),
             "Spread (RSI - MA)": float(last["Spread"]),
-            "SMA 20 (5m)": sma5m_status,
+            "EMA 8 (30m)": ema30m_status,
             "Z-Score (20d)": z_val,
             "Z-Score Amp (20d)": z_amp,
             "Status 15m": "ACIMA DA MÉDIA" if is_above else "ABAIXO DA MÉDIA",
@@ -808,7 +813,7 @@ def render_dashboard(
 
     render_summary_panel(
         int(acima_count), int(total),
-        int(sma5m_above_count), int(sma5m_below_count),
+        int(ema30m_above_count), int(ema30m_below_count),
         int(vwap_above_count), int(vwap_below_count),
         int(z_pos), int(z_neg),
         rss_val, rss_regime, rss_color,
@@ -872,7 +877,7 @@ def render_dashboard(
             return f"background-color: rgba(239,68,68,0.2); color: {DOWN}; font-weight: bold;"
         return ""
 
-    styled = _style_map(summary_df.style, hl_status, ["Status 15m", "SMA 20 (5m)", "Status VWAP"])
+    styled = _style_map(summary_df.style, hl_status, ["Status 15m", "EMA 8 (30m)", "Status VWAP"])
     styled = _style_map(styled, hl_daily, ["Var. Dia (%)"])
     styled = _style_map(styled, hl_event, ["Sinal Último Candle"])
     styled = _style_map(styled, hl_z, ["Z-Score (20d)", "Z-Score Amp (20d)"])
