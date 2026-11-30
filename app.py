@@ -1,9 +1,5 @@
-import html
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
@@ -759,176 +755,6 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
 
 
 # ----------------------------------------------------------------------------
-# DEX TOTAL 0DTE (SPY e QQQ)
-# ----------------------------------------------------------------------------
-DEX_ASSETS = {"SPY": "SPY", "QQQ": "QQQ"}
-DEX_MULTIPLIER = 100
-DEX_RISK_FREE = 0.04
-DEX_DIV_YIELD = 0.0
-DEX_MIN_IV = 0.01
-DEX_MIN_T_MINUTES = 1
-
-
-def _bs_d1(spot: float, strike: np.ndarray, iv: np.ndarray, t: float,
-           r: float, q: float) -> np.ndarray:
-    sqrt_t = np.sqrt(t)
-    return (np.log(spot / strike) + (r - q + 0.5 * iv**2) * t) / (iv * sqrt_t)
-
-
-def bs_delta(spot: float, strike: np.ndarray, iv: np.ndarray, t: float,
-             r: float, q: float, tipo: np.ndarray) -> np.ndarray:
-    """Delta Black-Scholes; calls positiva e puts negativa."""
-    d1 = _bs_d1(spot, strike, iv, t, r, q)
-    cdf = 0.5 * (1.0 + np.vectorize(__import__('math').erf)(d1 / np.sqrt(2.0)))
-    call_delta = np.exp(-q * t) * cdf
-    return np.where(tipo == "C", call_delta, call_delta - np.exp(-q * t))
-
-
-def bs_gamma(spot: float, strike: np.ndarray, iv: np.ndarray, t: float,
-             r: float, q: float) -> np.ndarray:
-    """Gamma Black-Scholes (igual para calls e puts)."""
-    d1 = _bs_d1(spot, strike, iv, t, r, q)
-    pdf = np.exp(-0.5 * d1**2) / np.sqrt(2.0 * np.pi)
-    return np.exp(-q * t) * pdf / (spot * iv * np.sqrt(t))
-
-
-def compute_dex_0dte(ativo: str, spot: float, calls: Optional[pd.DataFrame],
-                     puts: Optional[pd.DataFrame], now_ny: pd.Timestamp) -> Dict[str, object]:
-    """DEX 0DTE por strike: (Delta_call × Volume_call × Gamma_call)
-    + (Delta_put × Volume_put × Gamma_put).
-    O ponto monitorado é o strike com maior magnitude do DEX líquido.
-    """
-    cols = ["contractSymbol", "strike", "volume", "impliedVolatility"]
-    frames = []
-    for tipo, frame in (("C", calls), ("P", puts)):
-        if frame is not None and not frame.empty:
-            d0 = frame.reindex(columns=cols).copy()
-            d0["tipo"] = tipo
-            frames.append(d0)
-    d = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=cols + ["tipo"])
-    today_occ = now_ny.strftime("%y%m%d")
-    if not d.empty:
-        sym = d["contractSymbol"].astype(str)
-        d = d[(sym.str[-15:-9] == today_occ)].copy()
-    for c in ("strike", "volume", "impliedVolatility"):
-        d[c] = pd.to_numeric(d[c], errors="coerce")
-    d = d.dropna(subset=["strike", "volume", "impliedVolatility"])
-    d = d[(d["strike"] > 0) & (d["volume"] > 0) & (d["impliedVolatility"] >= DEX_MIN_IV)].copy()
-
-    profile = pd.DataFrame(columns=["Strike", "Call_DEX", "Put_DEX", "DEX_Total"])
-    target = None
-    total = 0.0
-    if not d.empty:
-        close = now_ny.normalize() + pd.Timedelta(hours=16)
-        secs = max((close - now_ny).total_seconds(), DEX_MIN_T_MINUTES * 60.0)
-        t = secs / (365.0 * 24.0 * 3600.0)
-        strikes = d["strike"].to_numpy(float)
-        iv = d["impliedVolatility"].to_numpy(float)
-        tipos = d["tipo"].to_numpy(str)
-        delta = bs_delta(spot, strikes, iv, t, DEX_RISK_FREE, DEX_DIV_YIELD, tipos)
-        gamma = bs_gamma(spot, strikes, iv, t, DEX_RISK_FREE, DEX_DIV_YIELD)
-        # Fórmula definida: Delta × Volume × Gamma, para calls e puts.
-        d["dex_signed"] = delta * d["volume"].to_numpy(float) * gamma
-        d = d[np.isfinite(d["dex_signed"])]
-        piv = d.pivot_table(index="strike", columns="tipo", values="dex_signed",
-                            aggfunc="sum", fill_value=0.0)
-        piv = piv.reindex(columns=["C", "P"], fill_value=0.0).sort_index()
-        profile = pd.DataFrame({
-            "Strike": piv.index.to_numpy(float),
-            "Call_DEX": piv["C"].to_numpy(float),
-            "Put_DEX": piv["P"].to_numpy(float),
-        })
-        profile["DEX_Total"] = profile["Call_DEX"] + profile["Put_DEX"]
-        if not profile.empty:
-            idx = profile["DEX_Total"].abs().idxmax()
-            target = float(profile.loc[idx, "Strike"])
-            total = float(profile["DEX_Total"].sum())
-    return {"Ativo": ativo, "Spot": float(spot), "DEX_Total": total,
-            "DEX_Ponto": target, "Contratos": int(len(d)), "Perfil": profile,
-            "Data_NY": today_occ}
-
-
-def _fetch_dex_one(ativo: str, now_ny: pd.Timestamp) -> Dict[str, object]:
-    tk = yf.Ticker(DEX_ASSETS[ativo])
-    spot = _yf_spot(tk)
-    today_iso = now_ny.strftime("%Y-%m-%d")
-    if today_iso not in tuple(tk.options or ()):
-        return compute_dex_0dte(ativo, spot, None, None, now_ny)
-    chain = tk.option_chain(today_iso)
-    return compute_dex_0dte(ativo, spot, chain.calls, chain.puts, now_ny)
-
-
-@st.cache_data(ttl=20, show_spinner=False)
-def fetch_dex_0dte() -> Tuple[List[Dict[str, object]], Dict[str, str]]:
-    now_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
-    rows, errors = [], {}
-    with ThreadPoolExecutor(max_workers=len(DEX_ASSETS)) as pool:
-        futures = {a: pool.submit(_fetch_dex_one, a, now_ny) for a in DEX_ASSETS}
-        for ativo, fut in futures.items():
-            try:
-                rows.append(fut.result())
-            except Exception as exc:
-                errors[ativo] = f"{type(exc).__name__}: {str(exc)[:100]}"
-    return rows, errors
-
-
-def render_dex_panel() -> None:
-    st.subheader("DEX TOTAL 0DTE · SPY · QQQ")
-    proximity_pct = st.number_input("Avisar quando o preço estiver a até (%) do ponto DEX", 0.01, 1.0, 0.10, 0.01,
-                                    key="dex_alert_proximity")
-    try:
-        rows, errors = fetch_dex_0dte()
-    except Exception as exc:
-        st.warning(f"Não foi possível obter a cadeia de opções: {exc}")
-        return
-    if errors:
-        for ativo, err in errors.items():
-            st.caption(f"{ativo}: {err}")
-    if not rows:
-        st.info("Aguardando dados de opções 0DTE para SPY e QQQ.")
-        return
-    cols = st.columns(2)
-    for col, row in zip(cols, rows):
-        ativo, spot, target = row["Ativo"], row["Spot"], row["DEX_Ponto"]
-        if target is None:
-            col.metric(ativo, "Sem dados 0DTE", help="Não foi encontrada cadeia válida para hoje.")
-            continue
-        dist_pct = abs(spot - target) / spot * 100.0 if spot else float("inf")
-        col.metric(f"{ativo} · Spot", f"{spot:,.2f}")
-        col.metric("Ponto de maior concentração DEX", f"{target:,.2f}",
-                   delta=f"{target - spot:+,.2f} até o nível")
-        col.caption(f"DEX Total líquido: {row['DEX_Total']:+,.6f} · Distância: {dist_pct:.3f}% · {row['Contratos']} contratos")
-        alert_key = f"dex_alert_{ativo}_{row['Data_NY']}_{target:.2f}"
-        if dist_pct <= proximity_pct:
-            if not st.session_state.get(alert_key, False):
-                st.toast(f"ALERTA {ativo}: preço chegou ao ponto de maior concentração DEX ({target:.2f})", icon="🔔")
-                st.session_state[alert_key] = True
-            col.warning(f"ALERTA: {ativo} próximo do ponto DEX {target:,.2f}")
-        else:
-            st.session_state[alert_key] = False
-    st.caption(
-        "DEX = (Delta Call × Volume Call × Gamma Call) + (Delta Put × Volume Put × Gamma Put), com delta e gamma estimados por Black-Scholes. "
-        "O ponto monitorado é o strike com maior magnitude do DEX líquido (calls + puts). "
-        "A atualização ocorre a cada 20–30 segundos enquanto o painel estiver aberto. "
-        "Dados de opções do Yahoo Finance podem ter atraso; isto não é feed institucional em tempo real."
-    )
-    with st.expander("Perfil DEX por strike"):
-        for row in rows:
-            prof = row["Perfil"]
-            if prof.empty:
-                st.write(f"{row['Ativo']}: sem perfil disponível")
-                continue
-            fig = go.Figure()
-            fig.add_trace(go.Bar(x=prof["Strike"], y=prof["Call_DEX"], name="Call DEX"))
-            fig.add_trace(go.Bar(x=prof["Strike"], y=prof["Put_DEX"], name="Put DEX"))
-            fig.add_trace(go.Scatter(x=prof["Strike"], y=prof["DEX_Total"], name="DEX Total líquido", yaxis="y2"))
-            fig.update_layout(title=f"{row['Ativo']} · DEX 0DTE por strike", barmode="relative",
-                              yaxis=dict(title="DEX assinado"), yaxis2=dict(title="DEX líquido", overlaying="y", side="right"),
-                              template="plotly_dark", height=360)
-            stretch(st.plotly_chart, fig, key=f"dex_profile_{row['Ativo']}", config={"displayModeBar": False})
-
-
-# ----------------------------------------------------------------------------
 # Dashboard
 # ----------------------------------------------------------------------------
 def render_dashboard(
@@ -939,7 +765,6 @@ def render_dashboard(
     candles_chart: int,
     ncols: int,
     rss_weights: Dict[str, float],
-    show_dex: bool = True,
 ) -> None:
     try:
         with st.spinner("Atualizando cotações..."):
@@ -1073,9 +898,6 @@ def render_dashboard(
                     hide_index=True,
                 )
 
-    if show_dex:
-        render_dex_panel()
-
     missing = [label(t) for t in TICKERS if t not in data_map]
     if missing:
         st.caption(f"Sem dados suficientes agora: {', '.join(missing)}")
@@ -1156,7 +978,6 @@ def main() -> None:
         include_extended = st.checkbox("Incluir Pré / After-Market", value=False)
         closed_only = st.checkbox("Somente candles fechados (sem repaint)", value=True)
         auto_refresh = st.checkbox("Auto-atualizar (30s)", value=True)
-        show_dex = st.checkbox("Monitorar DEX Total 0DTE (SPY/QQQ)", value=True)
         candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=78)
         ncols = st.slider("Colunas de gráficos", min_value=2, max_value=4, value=3)
 
@@ -1192,7 +1013,6 @@ def main() -> None:
         candles_chart,
         ncols,
         rss_weights,
-        show_dex,
     )
 
     if auto_refresh:
