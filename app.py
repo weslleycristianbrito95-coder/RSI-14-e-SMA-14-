@@ -280,7 +280,6 @@ def build_rss_contribution_figure(
 def _is_ny_rth_open(now_ny: pd.Timestamp) -> bool:
     if now_ny.weekday() >= 5:
         return False
-    # CORREÇÃO: o pregão regular termina às 16:00 (última barra de 1m é 15:59).
     return RTH_OPEN_ET <= now_ny.time() < RTH_CLOSE_ET
 
 
@@ -316,7 +315,6 @@ def calculate_rth_anchored_vwap(
     if d.empty:
         return np.nan, np.nan
 
-    # CORREÇÃO: exclui a barra rotulada 16:00 (já é após o fechamento regular).
     rth_all = d[(d.index.time >= RTH_OPEN_ET) & (d.index.time < RTH_CLOSE_ET)]
     if rth_all.empty:
         return np.nan, np.nan
@@ -423,9 +421,6 @@ def fetch_and_process_data(
                 if len(pct_live.dropna()) >= 1:
                     daily_change_pct = float(pct_live.dropna().iloc[-1])
 
-                # CORREÇÃO: a data da barra diária é tratada como data de calendário,
-                # sem converter um índice naive de UTC para NY (o que deslocava a barra
-                # para o dia anterior e deixava o pregão parcial de hoje entrar no Z-Score).
                 df_z = df_d
                 if closed_only:
                     idx = df_d.index
@@ -761,7 +756,6 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
 # ----------------------------------------------------------------------------
 # GEX 0DTE (Cboe, cotações com atraso)
 # ----------------------------------------------------------------------------
-# roots = prefixos OCC aceitos para 0DTE (SPXW e NDXP liquidam no fechamento, PM-settled)
 GEX_ASSETS: Dict[str, Dict[str, object]] = {
     "SPX": {"url": "https://cdn.cboe.com/api/global/delayed_quotes/options/_SPX.json", "roots": {"SPXW"}},
     "SPY": {"url": "https://cdn.cboe.com/api/global/delayed_quotes/options/SPY.json", "roots": {"SPY"}},
@@ -769,7 +763,6 @@ GEX_ASSETS: Dict[str, Dict[str, object]] = {
     "QQQ": {"url": "https://cdn.cboe.com/api/global/delayed_quotes/options/QQQ.json", "roots": {"QQQ"}},
 }
 GEX_CONTRACT_MULTIPLIER = 100
-# Cabeçalhos de navegador: o CDN da Cboe pode recusar requisições com cara de script.
 GEX_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -788,538 +781,456 @@ def _gex_today_ny() -> str:
 
 
 def compute_gex_0dte(ativo: str, payload: dict, today: str) -> Dict[str, object]:
-    """Calcula Call/Put/Net GEX das opções que vencem hoje (0DTE) a partir do JSON da Cboe.
-    GEX por contrato = gamma * OI * volume * 100 * spot^2 * 0,01 (calls somam, puts subtraem).
-    """
+    """Calcula Call/Put/Net GEX, Call Wall, Put Wall e GEX Acumulado (0DTE)."""
     roots = GEX_ASSETS[ativo]["roots"]
     data = payload["data"]
-    # VALIDAR: confirme qual campo traz o preço intraday no seu JSON.
-    spot = float(data.get("current_price") or data["close"])
+    spot = float(data.get("current_price") or data.get("close") or 0.0)
 
-    call_gex = put_gex = 0.0
+    call_gex_total = 0.0
+    put_gex_total = 0.0
     contratos = 0
     per_strike: Dict[float, List[float]] = {}  # strike -> [call_gex, put_gex]
-    for op in data["options"]:
+
+    for op in data.get("options", []):
         sym = op.get("option", "")
         if len(sym) < 16:
             continue
+
         # Formato OCC: ROOT + YYMMDD + C/P + strike*1000 (8 dígitos)
         root, exp, tipo = sym[:-15], sym[-15:-9], sym[-9]
         if root not in roots or exp != today:
             continue
+
         try:
             strike = int(sym[-8:]) / 1000.0
-        except ValueError:
+            gamma = float(op.get("gamma") or 0.0)
+            oi = float(op.get("open_interest") or 0.0)
+            vol = float(op.get("volume") or 0.0)
+        except (TypeError, ValueError):
             continue
 
-        gamma = float(op.get("gamma") or 0)
-        oi = float(op.get("open_interest") or 0)
-        vol = float(op.get("volume") or 0)
-        if gamma <= 0 or oi <= 0 or vol <= 0:
+        if gamma <= 0 or oi <= 0:
             continue
 
-        gex = gamma * oi * vol * GEX_CONTRACT_MULTIPLIER * spot**2 * 0.01
-        bucket = per_strike.setdefault(strike, [0.0, 0.0])
+        gex_val = gamma * oi * max(vol, 1.0) * GEX_CONTRACT_MULTIPLIER * (spot ** 2) * 0.01
+
+        if strike not in per_strike:
+            per_strike[strike] = [0.0, 0.0]
+
         if tipo == "C":
-            call_gex += gex
-            bucket[0] += gex
+            per_strike[strike][0] += gex_val
+            call_gex_total += gex_val
         elif tipo == "P":
-            put_gex -= gex
-            bucket[1] -= gex
-        else:
-            continue
+            per_strike[strike][1] -= gex_val
+            put_gex_total -= gex_val
+
         contratos += 1
 
-    # Perfil por strike: Net = Call + Put; acumulado = soma corrida do menor para o maior strike
-    profile = pd.DataFrame(
-        [(k, v[0], v[1]) for k, v in sorted(per_strike.items())],
-        columns=["Strike", "Call_GEX", "Put_GEX"],
-    )
-    call_wall = put_wall = None
-    if not profile.empty:
-        profile["Net_GEX"] = profile["Call_GEX"] + profile["Put_GEX"]
-        profile["Cum_GEX"] = profile["Net_GEX"].cumsum()
-        if profile["Call_GEX"].max() > 0:
-            call_wall = float(profile.loc[profile["Call_GEX"].idxmax(), "Strike"])
-        if profile["Put_GEX"].min() < 0:
-            put_wall = float(profile.loc[profile["Put_GEX"].idxmin(), "Strike"])
+    if not per_strike:
+        return {
+            "ativo": ativo,
+            "spot": spot,
+            "call_gex": 0.0,
+            "put_gex": 0.0,
+            "net_gex": 0.0,
+            "call_wall": np.nan,
+            "put_wall": np.nan,
+            "zero_gamma": np.nan,
+            "contratos": 0,
+            "df_strikes": pd.DataFrame(),
+        }
+
+    rows = []
+    for strike in sorted(per_strike.keys()):
+        c_gex, p_gex = per_strike[strike]
+        net = c_gex + p_gex
+        rows.append({
+            "Strike": strike,
+            "Call_GEX": c_gex,
+            "Put_GEX": p_gex,
+            "Net_GEX": net,
+        })
+
+    df_strikes = pd.DataFrame(rows).sort_values("Strike").reset_index(drop=True)
+    df_strikes["Cum_GEX"] = df_strikes["Net_GEX"].cumsum()
+
+    call_wall = float(df_strikes.loc[df_strikes["Call_GEX"].idxmax(), "Strike"])
+    put_wall = float(df_strikes.loc[df_strikes["Put_GEX"].idxmin(), "Strike"])
+
+    zero_gamma = np.nan
+    sign_changes = np.where(np.diff(np.sign(df_strikes["Cum_GEX"])) != 0)[0]
+    if len(sign_changes) > 0:
+        zero_gamma = float(df_strikes.loc[sign_changes[0], "Strike"])
 
     return {
-        "Ativo": ativo, "Spot": spot,
-        "Call_GEX": call_gex, "Put_GEX": put_gex, "Net_GEX": call_gex + put_gex,
-        "Call_Wall": call_wall, "Put_Wall": put_wall,
-        "Contratos": contratos, "Data_NY": today, "Perfil": profile,
+        "ativo": ativo,
+        "spot": spot,
+        "call_gex": call_gex_total,
+        "put_gex": put_gex_total,
+        "net_gex": call_gex_total + put_gex_total,
+        "call_wall": call_wall,
+        "put_wall": put_wall,
+        "zero_gamma": zero_gamma,
+        "contratos": contratos,
+        "df_strikes": df_strikes,
     }
 
 
-def _fetch_gex_one(ativo: str, today: str) -> Dict[str, object]:
-    url = str(GEX_ASSETS[ativo]["url"])
-    for attempt in range(3):
-        resp = requests.get(url, headers=GEX_HEADERS, timeout=20)
-        # 429/5xx são transitórios: tenta de novo. 403 é bloqueio e falha na hora.
-        if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-            _time.sleep(1.5 * (attempt + 1))
-            continue
-        if resp.status_code >= 400:
-            # resp.url mostra o endereço final (após redirecionamentos), útil para diagnosticar bloqueio
-            raise RuntimeError(f"HTTP {resp.status_code} em {resp.url}")
-        return compute_gex_0dte(ativo, resp.json(), today)
-    raise RuntimeError("Sem resposta da Cboe")
-
-
 @st.cache_data(ttl=60, show_spinner=False)
-def fetch_gex_0dte() -> Tuple[List[Dict[str, object]], Dict[str, str]]:
-    """Baixa os 4 ativos em paralelo. Retorna (linhas_ok, {ativo: erro})."""
+def fetch_gex_0dte_all() -> Dict[str, Dict[str, object]]:
+    """Busca e calcula GEX 0DTE em paralelo para SPX, SPY, NDX e QQQ."""
     today = _gex_today_ny()
-    rows: List[Dict[str, object]] = []
-    errors: Dict[str, str] = {}
+
+    def _fetch_one(ativo: str) -> Tuple[str, Dict[str, object]]:
+        url = str(GEX_ASSETS[ativo]["url"])
+        resp = requests.get(url, headers=GEX_HEADERS, timeout=10)
+        resp.raise_for_status()
+        return ativo, compute_gex_0dte(ativo, resp.json(), today)
+
+    results: Dict[str, Dict[str, object]] = {}
     with ThreadPoolExecutor(max_workers=len(GEX_ASSETS)) as pool:
-        futures = {a: pool.submit(_fetch_gex_one, a, today) for a in GEX_ASSETS}
-        for ativo, fut in futures.items():
+        futures = [pool.submit(_fetch_one, ativo) for ativo in GEX_ASSETS]
+        for fut in futures:
             try:
-                rows.append(fut.result())
+                ativo, res = fut.result()
+                results[ativo] = res
             except Exception as exc:
-                errors[ativo] = str(exc)[:140]
-    return rows, errors
+                results[ativo] = {"erro": str(exc), "df_strikes": pd.DataFrame()}
+    return results
 
 
-def _fmt_gex(v: float) -> str:
-    if v is None or not np.isfinite(v):
-        return "–"
-    sign = "-" if v < 0 else ""
-    a = abs(v)
-    for div, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
-        if a >= div:
-            return f"{sign}${a / div:.2f}{suffix}"
-    return f"{sign}${a:,.0f}"
+def build_gex_profile_figure(gex_res: Dict[str, object], range_pct: float = 0.03) -> go.Figure:
+    """Gráfico de GEX por strike (Call/Put) + linha de GEX Acumulado + Call Wall e Put Wall."""
+    df = gex_res["df_strikes"]
+    spot = float(gex_res["spot"])
+    call_wall = float(gex_res["call_wall"])
+    put_wall = float(gex_res["put_wall"])
+    ativo = gex_res["ativo"]
 
-
-def _fmt_strike(v: Optional[float]) -> str:
-    if v is None or not np.isfinite(v):
-        return "–"
-    return f"{v:,.2f}".rstrip("0").rstrip(".")
-
-
-def _gex_card(ativo: str, row: Optional[Dict[str, object]], err: Optional[str]) -> str:
-    head = f'<div class="vm-card"><div class="vm-card-title">{ativo} · 0DTE</div>'
-    if row is None:
-        return (
-            head + '<div class="vm-card-sub">Indisponível agora</div>'
-            '<div class="vm-pct" style="color:#888888">–</div>'
-            f'<div class="vm-legend"><span>{html.escape(err or "sem resposta")}</span></div></div>'
-        )
-    if int(row["Contratos"]) == 0:
-        return (
-            head + '<div class="vm-card-sub">Sem opções 0DTE com gamma, OI e volume hoje</div>'
-            '<div class="vm-pct" style="color:#888888">–</div></div>'
-        )
-
-    call, put, net = float(row["Call_GEX"]), float(row["Put_GEX"]), float(row["Net_GEX"])
-    total = call + abs(put)
-    pct_call = call / total * 100.0 if total > 0 else 50.0
-    if net > 0:
-        color, badge = UP, "GAMMA POSITIVO"
-    elif net < 0:
-        color, badge = DOWN, "GAMMA NEGATIVO"
-    else:
-        color, badge = AMBER, "NEUTRO"
-
-    return (
-        head
-        + f'<div class="vm-card-sub">Spot {float(row["Spot"]):,.2f} · {int(row["Contratos"])} contratos</div>'
-        f'<div><span class="vm-pct" style="color:{color}">{_fmt_gex(net)}</span>'
-        f'<span class="vm-count">{badge}</span></div>'
-        f'<div class="vm-bar"><div style="width:{pct_call:.1f}%;background:{UP}"></div>'
-        f'<div style="width:{100 - pct_call:.1f}%;background:{DOWN}"></div></div>'
-        f'<div class="vm-legend"><span style="color:{UP}">▲ Call {_fmt_gex(call)}</span>'
-        f'<span style="color:{DOWN}">▼ Put {_fmt_gex(put)}</span></div>'
-        f'<div class="vm-legend" style="margin-top:6px;opacity:1">'
-        f'<span style="color:{UP}">Call Wall {_fmt_strike(row.get("Call_Wall"))}</span>'
-        f'<span style="color:{DOWN}">Put Wall {_fmt_strike(row.get("Put_Wall"))}</span></div></div>'
-    )
-
-
-def build_gex_profile_figure(ativo: str, row: Dict[str, object], window_pct: float) -> go.Figure:
-    """GEX por strike (Call/Put), GEX acumulado e marcações de Spot, Call Wall e Put Wall."""
-    prof: pd.DataFrame = row["Perfil"]
-    spot = float(row["Spot"])
-    call_wall, put_wall = row.get("Call_Wall"), row.get("Put_Wall")
-
-    lo, hi = spot * (1 - window_pct / 100.0), spot * (1 + window_pct / 100.0)
-    for wall in (call_wall, put_wall):
-        if wall is not None:
-            lo, hi = min(lo, wall), max(hi, wall)
-    pad = (hi - lo) * 0.02
-    lo, hi = lo - pad, hi + pad
-    view = prof[(prof["Strike"] >= lo) & (prof["Strike"] <= hi)]
+    low_bound = min(spot * (1.0 - range_pct), put_wall * 0.995) if spot > 0 else df["Strike"].min()
+    high_bound = max(spot * (1.0 + range_pct), call_wall * 1.005) if spot > 0 else df["Strike"].max()
+    d = df[(df["Strike"] >= low_bound) & (df["Strike"] <= high_bound)].copy()
+    if d.empty:
+        d = df.copy()
 
     fig = make_subplots(specs=[[{"secondary_y": True}]])
-    fig.add_trace(go.Bar(
-        x=view["Strike"], y=view["Call_GEX"], name="Call GEX", marker_color=UP, opacity=0.85,
-        hovertemplate="Strike %{x:,.2f}<br>Call GEX %{y:,.0f}<extra></extra>"), secondary_y=False)
-    fig.add_trace(go.Bar(
-        x=view["Strike"], y=view["Put_GEX"], name="Put GEX", marker_color=DOWN, opacity=0.85,
-        hovertemplate="Strike %{x:,.2f}<br>Put GEX %{y:,.0f}<extra></extra>"), secondary_y=False)
-    fig.add_trace(go.Scatter(
-        x=view["Strike"], y=view["Cum_GEX"], name="GEX acumulado", mode="lines",
-        line=dict(color=AMBER, width=2.2, shape="hv"),
-        hovertemplate="Strike %{x:,.2f}<br>GEX acumulado %{y:,.0f}<extra></extra>"), secondary_y=True)
 
-    fig.add_vline(x=spot, line_dash="dash", line_width=1.2, line_color="rgba(255,255,255,0.7)",
-                  annotation_text=f"Spot {_fmt_strike(spot)}", annotation_position="top")
-    if call_wall is not None:
-        fig.add_vline(x=call_wall, line_dash="dot", line_width=1.5, line_color=UP,
-                      annotation_text=f"Call Wall {_fmt_strike(call_wall)}", annotation_position="top right",
-                      annotation_font_color=UP)
-    if put_wall is not None:
-        fig.add_vline(x=put_wall, line_dash="dot", line_width=1.5, line_color=DOWN,
-                      annotation_text=f"Put Wall {_fmt_strike(put_wall)}", annotation_position="top left",
-                      annotation_font_color=DOWN)
+    fig.add_trace(
+        go.Bar(
+            x=d["Strike"],
+            y=d["Call_GEX"] / 1e6,
+            name="Call GEX ($M)",
+            marker_color=UP,
+            opacity=0.80,
+            hovertemplate="Strike %{x:,.2f}<br>Call GEX: $%{y:,.2f}M<extra></extra>",
+        ),
+        secondary_y=False,
+    )
+    fig.add_trace(
+        go.Bar(
+            x=d["Strike"],
+            y=d["Put_GEX"] / 1e6,
+            name="Put GEX ($M)",
+            marker_color=DOWN,
+            opacity=0.80,
+            hovertemplate="Strike %{x:,.2f}<br>Put GEX: $%{y:,.2f}M<extra></extra>",
+        ),
+        secondary_y=False,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=d["Strike"],
+            y=d["Cum_GEX"] / 1e6,
+            name="GEX Acumulado ($M)",
+            mode="lines+markers",
+            line=dict(color="#38bdf8", width=2.4),
+            marker=dict(size=4),
+            hovertemplate="Strike %{x:,.2f}<br>GEX Acumulado: $%{y:,.2f}M<extra></extra>",
+        ),
+        secondary_y=True,
+    )
+
+    if np.isfinite(spot) and spot > 0:
+        fig.add_vline(
+            x=spot,
+            line_width=1.5,
+            line_dash="dot",
+            line_color="#ffffff",
+            annotation_text=f"Spot {spot:,.2f}",
+            annotation_position="top",
+            annotation_font=dict(color="#ffffff", size=11),
+        )
+    if np.isfinite(call_wall):
+        fig.add_vline(
+            x=call_wall,
+            line_width=2,
+            line_dash="dash",
+            line_color=UP,
+            annotation_text=f"Call Wall {call_wall:,.2f}",
+            annotation_position="top right",
+            annotation_font=dict(color=UP, size=11),
+        )
+    if np.isfinite(put_wall):
+        fig.add_vline(
+            x=put_wall,
+            line_width=2,
+            line_dash="dash",
+            line_color=DOWN,
+            annotation_text=f"Put Wall {put_wall:,.2f}",
+            annotation_position="top left",
+            annotation_font=dict(color=DOWN, size=11),
+        )
+
+    fig.add_hline(y=0, line_width=1, line_color="rgba(255,255,255,0.2)", secondary_y=False)
+    fig.add_hline(y=0, line_width=1, line_dash="dot", line_color="rgba(56,189,248,0.3)", secondary_y=True)
 
     fig.update_layout(
-        height=400, template="plotly_dark", barmode="relative",
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(255,255,255,0.02)",
-        margin=dict(l=10, r=10, t=40, b=10), hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-        font=dict(size=11), title=dict(text=f"{ativo} · GEX 0DTE por strike", font=dict(size=13)),
+        title=f"<b>{ativo} · Perfil GEX 0DTE, Call/Put Wall e Acumulado</b>",
+        barmode="relative",
+        height=420,
+        template="plotly_dark",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(255,255,255,0.02)",
+        margin=dict(l=10, r=10, t=55, b=10),
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
     )
-    fig.update_xaxes(range=[lo, hi], title_text="Strike", showgrid=False)
-    fig.update_yaxes(title_text="GEX por strike ($)", tickformat=".2s", gridcolor="rgba(255,255,255,0.06)",
-                     secondary_y=False)
-    fig.update_yaxes(title_text="GEX acumulado ($)", tickformat=".2s", showgrid=False, secondary_y=True)
+    fig.update_xaxes(title="Strike", gridcolor="rgba(255,255,255,0.05)")
+    fig.update_yaxes(title_text="GEX por Strike ($M)", secondary_y=False, gridcolor="rgba(255,255,255,0.05)")
+    fig.update_yaxes(title_text="GEX Acumulado ($M)", secondary_y=True, showgrid=False)
+
     return fig
 
 
-def render_gex_panel() -> None:
-    st.subheader("GEX 0DTE · SPX · SPY · NDX · QQQ")
-    try:
-        rows, errors = fetch_gex_0dte()
-    except Exception:
-        st.warning("Não foi possível obter os dados da Cboe agora.")
-        return
+def render_gex_section() -> None:
+    st.subheader("Exposição Gama 0DTE (GEX) — Call Wall, Put Wall & Acumulado")
+    gex_all = fetch_gex_0dte_all()
 
-    by_asset = {str(r["Ativo"]): r for r in rows}
     cols = st.columns(len(GEX_ASSETS))
-    for col, ativo in zip(cols, GEX_ASSETS):
-        col.markdown(_gex_card(ativo, by_asset.get(ativo), errors.get(ativo)), unsafe_allow_html=True)
+    for col, ativo in zip(cols, GEX_ASSETS.keys()):
+        res = gex_all.get(ativo, {})
+        with col:
+            if res.get("erro") or res.get("df_strikes", pd.DataFrame()).empty:
+                st.metric(label=f"{ativo} · Net GEX 0DTE", value="Sem dados")
+                st.caption("Fora do pregão ou chain 0DTE indisponível.")
+                continue
 
-    available = [a for a in GEX_ASSETS if a in by_asset and not by_asset[a]["Perfil"].empty]
+            net_m = res["net_gex"] / 1e6
+            st.metric(
+                label=f"{ativo} (Spot {res['spot']:,.2f})",
+                value=f"${net_m:+,.1f}M",
+                delta=f"CW: {res['call_wall']:,.0f} | PW: {res['put_wall']:,.0f}",
+                delta_color="off",
+            )
+            st.caption(
+                f"Call Wall: **{res['call_wall']:,.2f}** · "
+                f"Put Wall: **{res['put_wall']:,.2f}**"
+            )
+
+    available = [
+        a for a in GEX_ASSETS.keys()
+        if not gex_all.get(a, {}).get("df_strikes", pd.DataFrame()).empty
+    ]
     if available:
-        c_sel, c_win = st.columns([2, 1])
-        with c_sel:
-            sel = st.radio("Ativo do gráfico", available, horizontal=True, key="gex_chart_asset")
-        with c_win:
-            win = st.slider("Janela de strikes (± % do spot)", 1, 10, 3, key="gex_chart_window")
-        stretch(
-            st.plotly_chart,
-            build_gex_profile_figure(sel, by_asset[sel], float(win)),
-            key="chart_gex_profile",
-            config={"displayModeBar": False},
-        )
-
-    if rows:
-        with st.expander("Detalhe do GEX 0DTE"):
-            df_gex = pd.DataFrame(rows)[
-                ["Ativo", "Spot", "Call_GEX", "Put_GEX", "Net_GEX", "Call_Wall", "Put_Wall", "Contratos", "Data_NY"]
-            ]
-            stretch(
-                st.dataframe,
-                df_gex.style.format({
-                    "Spot": "{:,.2f}",
-                    "Call_GEX": "{:,.0f}",
-                    "Put_GEX": "{:,.0f}",
-                    "Net_GEX": "{:,.0f}",
-                    "Call_Wall": "{:,.2f}",
-                    "Put_Wall": "{:,.2f}",
-                }, na_rep="-"),
-                hide_index=True,
-            )
-
-    st.caption(
-        "Fonte: cotações atrasadas da Cboe, apenas opções que vencem hoje (data de Nova York). "
-        "GEX = gamma × OI × volume × 100 × spot² × 0,01; calls positivas e puts negativas. "
-        "Call Wall = strike com maior Call GEX; Put Wall = strike com maior |Put GEX|. "
-        "GEX acumulado = soma corrida do Net GEX do menor para o maior strike (o último ponto é o Net GEX total). "
-        "Convenção usual de leitura (assume dealers comprados em calls e vendidos em puts, uma hipótese "
-        "de posicionamento e não um dado observado): Net > 0 tende a amortecer movimentos, Net < 0 a amplificá-los."
-    )
+        c_sel, c_rng = st.columns([1, 2])
+        selected_gex = c_sel.selectbox("Ativo GEX 0DTE", available, index=0)
+        range_pct = c_rng.slider("Faixa de strikes ao redor do Spot (%)", 1.0, 10.0, 3.0, 0.5) / 100.0
+        fig_gex = build_gex_profile_figure(gex_all[selected_gex], range_pct=range_pct)
+        stretch(st.plotly_chart, fig_gex)
 
 
 # ----------------------------------------------------------------------------
-# Dashboard
+# Tabela consolidada & Aplicação Principal
 # ----------------------------------------------------------------------------
-def render_dashboard(
-    rsi_len: int,
-    ma_len: int,
-    include_extended: bool,
-    closed_only: bool,
-    candles_chart: int,
-    ncols: int,
-    rss_weights: Dict[str, float],
-    show_gex: bool = True,
-) -> None:
-    try:
-        with st.spinner("Atualizando cotações..."):
-            data_map = fetch_and_process_data(
-                tuple(TICKERS), int(rsi_len), int(ma_len), include_extended, closed_only
-            )
-    except RuntimeError:
-        st.error("Não foi possível obter dados do Yahoo Finance no momento. Tente novamente em instantes.")
-        return
+def _fmt_bool_dir(val) -> str:
+    if pd.isna(val):
+        return "-"
+    return "▲ ACIMA" if bool(val) else "▼ ABAIXO"
 
+
+def _fmt_num(val, fmt: str) -> str:
+    if val is None or not np.isfinite(val):
+        return "-"
+    return format(float(val), fmt)
+
+
+def build_summary_table(data_map: Dict[str, pd.DataFrame]) -> pd.DataFrame:
     rows = []
-    rss_inputs = []
-    acima_count = 0
-    ema30m_above_count = 0
-    ema30m_below_count = 0
-    vwap_above_count = 0
-    vwap_below_count = 0
-    z_pos, z_neg = 0, 0
-    rsi_col, ma_col = f"RSI ({rsi_len})", f"Média RSI ({ma_len})"
-
     for ticker in TICKERS:
-        df = data_map.get(ticker)
-        if df is None:
+        if ticker not in data_map:
             continue
-        last, prev = df.iloc[-1], df.iloc[-2]
-        is_above, was_above = bool(last["Acima_Media"]), bool(prev["Acima_Media"])
-        acima_count += is_above
-
-        above_30m = last["Above_EMA8_30m"]
-        if pd.notna(above_30m):
-            if bool(above_30m):
-                ema30m_above_count += 1
-                ema30m_status = "ACIMA"
-            else:
-                ema30m_below_count += 1
-                ema30m_status = "ABAIXO"
-        else:
-            ema30m_status = "-"
-
-        vwap_val = float(last["VWAP_RTH"]) if pd.notna(last["VWAP_RTH"]) else np.nan
-        above_vwap = last["Above_VWAP_RTH"]
-        if pd.notna(above_vwap):
-            if bool(above_vwap):
-                vwap_above_count += 1
-                vwap_status = "ACIMA"
-            else:
-                vwap_below_count += 1
-                vwap_status = "ABAIXO"
-        else:
-            vwap_status = "-"
-
-        daily_chg = float(last["Daily_Change_Pct"]) if pd.notna(last["Daily_Change_Pct"]) else np.nan
-
-        z_val = float(last["Z_Score_20d"]) if pd.notna(last["Z_Score_20d"]) else np.nan
-        z_raw_val = float(last["Z_Raw_20d"]) if pd.notna(last["Z_Raw_20d"]) else np.nan
-        if pd.notna(z_val):
-            z_pos += z_val > 0
-            z_neg += z_val < 0
-        if pd.notna(z_raw_val):
-            s_i = -1.0 if ticker in INVERTED_TICKERS else 1.0
-            w_i = float(rss_weights.get(ticker, 1.0))
-            rss_inputs.append((label(ticker), z_raw_val, s_i, w_i))
-        z_amp = float(last["Z_Score_Amp_20d"]) if pd.notna(last["Z_Score_Amp_20d"]) else np.nan
-
-        if is_above and not was_above:
-            evento = "CRUZOU PARA CIMA"
-        elif not is_above and was_above:
-            evento = "CRUZOU PARA BAIXO"
-        else:
-            evento = "Mantendo tendência"
+        df = data_map[ticker]
+        last = df.iloc[-1]
+        price = float(last["Close"]) if "Close" in last and pd.notna(last["Close"]) else np.nan
+        rsi_val = float(last["RSI"])
+        ma_val = float(last["RSI_MA"])
+        spread_val = float(last["Spread"])
+        above_15m = bool(last["Acima_Media"])
 
         rows.append({
-            "Grupo": GROUP_OF[ticker],
+            "Grupo": GROUP_OF.get(ticker, ""),
             "Ativo": label(ticker),
-            "Último Candle (BRT)": df.index[-1].strftime("%d/%m %H:%M"),
-            "Preço": fmt_price(ticker, float(last["Close"])),
-            "VWAP RTH (1m)": fmt_price(ticker, vwap_val),
-            "Status VWAP": vwap_status,
-            "Var. Dia (%)": daily_chg,
-            rsi_col: float(last["RSI"]),
-            ma_col: float(last["RSI_MA"]),
-            "Spread (RSI - MA)": float(last["Spread"]),
-            "EMA 8 (30m)": ema30m_status,
-            "Z-Score (20d)": z_val,
-            "Z-Score Amp (20d)": z_amp,
-            "Status 15m": "ACIMA DA MÉDIA" if is_above else "ABAIXO DA MÉDIA",
-            "Sinal Último Candle": evento,
+            "Preço": fmt_price(ticker, price),
+            "Var. Dia (%)": _fmt_num(last.get("Daily_Change_Pct"), "+.2f"),
+            "15m RSI vs SMA": "▲ ACIMA" if above_15m else "▼ ABAIXO",
+            "RSI(14)": _fmt_num(rsi_val, ".1f"),
+            "SMA(20)": _fmt_num(ma_val, ".1f"),
+            "Spread": _fmt_num(spread_val, "+.1f"),
+            "30m EMA(8)": _fmt_bool_dir(last.get("Above_EMA8_30m")),
+            "1m VWAP RTH": _fmt_bool_dir(last.get("Above_VWAP_RTH")),
+            "Z-Ret 20d": _fmt_num(last.get("Z_Score_20d"), "+.2f"),
+            "Z-Amp 20d": _fmt_num(last.get("Z_Score_Amp_20d"), "+.2f"),
         })
-
-    summary_df = pd.DataFrame(rows)
-    total = len(summary_df)
-    rss_val, rss_regime, rss_color, rss_detail_df = calculate_risk_sentiment_score(rss_inputs)
-    rss_eq_val, rss_eq_regime, rss_eq_color = calculate_unweighted_rss(rss_detail_df)
-
-    render_summary_panel(
-        int(acima_count), int(total),
-        int(ema30m_above_count), int(ema30m_below_count),
-        int(vwap_above_count), int(vwap_below_count),
-        int(z_pos), int(z_neg),
-        rss_val, rss_regime, rss_color,
-        rss_eq_val, rss_eq_regime, rss_eq_color,
-    )
-
-    if not rss_detail_df.empty:
-        with st.expander("Detalhe e Contribuição do Risk Sentiment Score (RSS_t)"):
-            col_chart, col_tbl = st.columns([1.15, 1.0])
-            with col_chart:
-                chart_mode = st.radio(
-                    "Visualização do gráfico",
-                    options=["Ponderado", "Sem ponderação"],
-                    horizontal=True,
-                    key="rss_chart_mode",
-                )
-                chart_col = "Contrib. Pond." if chart_mode == "Ponderado" else "Contrib. s/ Pond."
-                stretch(
-                    st.plotly_chart,
-                    build_rss_contribution_figure(rss_detail_df, chart_col),
-                    key="chart_rss_contrib",
-                    config={"displayModeBar": False},
-                )
-            with col_tbl:
-                stretch(
-                    st.dataframe,
-                    rss_detail_df.style.format({
-                        "w_i": "{:.2f}",
-                        "Z_raw": "{:+.2f}",
-                        "s_i * Z_i": "{:+.2f}",
-                        "Contrib. Pond.": "{:+.4f}",
-                        "Contrib. s/ Pond.": "{:+.4f}",
-                    }),
-                    hide_index=True,
-                )
-
-    if show_gex:
-        render_gex_panel()
-
-    missing = [label(t) for t in TICKERS if t not in data_map]
-    if missing:
-        st.caption(f"Sem dados suficientes agora: {', '.join(missing)}")
-
-    def hl_status(v):
-        if v in ("ACIMA DA MÉDIA", "ACIMA"):
-            return f"background-color: rgba(16,185,129,0.25); color: {UP}; font-weight: bold;"
-        if v in ("ABAIXO DA MÉDIA", "ABAIXO"):
-            return f"background-color: rgba(239,68,68,0.25); color: {DOWN}; font-weight: bold;"
-        return ""
-
-    def hl_daily(v):
-        if pd.isna(v):
-            return ""
-        if v > 0:
-            return f"color: {UP}; font-weight: bold;"
-        if v < 0:
-            return f"color: {DOWN}; font-weight: bold;"
-        return ""
-
-    def hl_event(v):
-        if "CIMA" in v:
-            return f"color: {UP}; font-weight: bold;"
-        if "BAIXO" in v:
-            return f"color: {DOWN}; font-weight: bold;"
-        return "color: #888888;"
-
-    def hl_z(v):
-        if pd.isna(v):
-            return ""
-        if v > 1.5:
-            return f"background-color: rgba(16,185,129,0.2); color: {UP}; font-weight: bold;"
-        if v < -1.5:
-            return f"background-color: rgba(239,68,68,0.2); color: {DOWN}; font-weight: bold;"
-        return ""
-
-    styled = _style_map(summary_df.style, hl_status, ["Status 15m", "EMA 8 (30m)", "Status VWAP"])
-    styled = _style_map(styled, hl_daily, ["Var. Dia (%)"])
-    styled = _style_map(styled, hl_event, ["Sinal Último Candle"])
-    styled = _style_map(styled, hl_z, ["Z-Score (20d)", "Z-Score Amp (20d)"])
-    styled = styled.format({
-        "Var. Dia (%)": "{:+.2f}%",
-        rsi_col: "{:.2f}",
-        ma_col: "{:.2f}",
-        "Spread (RSI - MA)": "{:+.2f}",
-        "Z-Score (20d)": "{:+.2f}",
-        "Z-Score Amp (20d)": "{:+.2f}",
-    }, na_rep="-")
-
-    stretch(st.dataframe, styled, hide_index=True)
-    st.caption(
-        "VWAP RTH (1m) ancorada em 09:30 ET calculada apenas para ETFs e Ações com volume positivo "
-        "(Forex, índices e ativos sem volume confiável exibem '-'). "
-        "VIX, DXY, IEF e SHY usam leitura invertida nos indicadores de viés e no RSS_t. "
-        "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores"
-        + (" (apenas pregões completos)." if closed_only else " (inclui o dia em andamento).")
-    )
-
-    st.subheader(f"RSI({rsi_len}) vs. Média ({ma_len}) — Gráfico de 15 Minutos")
-    tabs = st.tabs(list(TICKER_GROUPS))
-    for tab, (group, tks) in zip(tabs, TICKER_GROUPS.items()):
-        with tab:
-            active = [t for t in tks if t in data_map]
-            if not active:
-                st.info("Sem dados para este grupo no momento.")
-                continue
-            fig = build_group_figure(active, data_map, candles_chart, ncols)
-            stretch(st.plotly_chart, fig, key=f"chart_{group}", config={"displayModeBar": False})
+    return pd.DataFrame(rows)
 
 
 def main() -> None:
-    st.title("VIÉS MACRO 15M")
+    st.title("Viés Macro 15M — RSI vs SMA")
 
     with st.sidebar:
         st.header("Parâmetros")
-        rsi_len = st.number_input("Período RSI", min_value=2, max_value=50, value=RSI_PERIOD)
-        ma_len = st.number_input("Média Móvel no RSI (SMA)", min_value=2, max_value=50, value=RSI_MA_PERIOD)
-        include_extended = st.checkbox("Incluir Pré / After-Market", value=False)
-        closed_only = st.checkbox("Somente candles fechados (sem repaint)", value=True)
-        auto_refresh = st.checkbox("Auto-atualizar (30s)", value=True)
-        show_gex = st.checkbox("Mostrar GEX 0DTE (Cboe)", value=True)
-        candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=78)
-        ncols = st.slider("Colunas de gráficos", min_value=2, max_value=4, value=3)
+        rsi_len = st.number_input("Período RSI (Wilder)", min_value=2, max_value=100, value=RSI_PERIOD, step=1)
+        ma_len = st.number_input("Média do RSI (SMA)", min_value=2, max_value=200, value=RSI_MA_PERIOD, step=1)
+        candles = st.slider("Candles por gráfico (15m)", min_value=20, max_value=240, value=80, step=10)
+        ncols = st.selectbox("Colunas nos gráficos", options=[2, 3, 4], index=1)
 
-        st.header("Pesos RSS_t (w_i)")
-        weight_mode = st.radio(
-            "Esquema de pesos",
-            options=["Ponderado (padrão)", "Pesos iguais (1.0)", "Ajuste manual"],
-            index=0,
-        )
+        include_extended = st.checkbox("Incluir pré/pós-mercado (intraday)", value=True)
+        closed_only = st.checkbox("Usar apenas candles fechados", value=True)
 
-        rss_weights: Dict[str, float] = {t: 1.0 for t in TICKERS}
-        if weight_mode == "Ponderado (padrão)":
-            rss_weights.update(DEFAULT_RSS_WEIGHTS)
-        elif weight_mode == "Ajuste manual":
-            rss_weights.update(DEFAULT_RSS_WEIGHTS)
-            for key_t in ["^GSPC", "^NDX", "^VIX", "DX-Y.NYB", "HYG", "XLF"]:
-                rss_weights[key_t] = st.number_input(
-                    f"Peso {label(key_t)}",
-                    min_value=0.0,
-                    max_value=5.0,
-                    step=0.25,
-                    value=float(rss_weights[key_t]),
-                )
+        st.divider()
+        st.subheader("Pesos do RSS (w_i)")
+        rss_weights: Dict[str, float] = {}
+        for t in TICKERS:
+            default_w = DEFAULT_RSS_WEIGHTS.get(t, 1.0)
+            rss_weights[t] = st.number_input(
+                f"{label(t)}",
+                min_value=0.0,
+                max_value=10.0,
+                value=float(default_w),
+                step=0.25,
+                key=f"rss_w_{t}",
+            )
 
-        if stretch(st.button, "Atualizar Agora"):
+        st.divider()
+        auto_refresh = st.checkbox("Atualização automática", value=False)
+        refresh_sec = st.slider("Intervalo (segundos)", min_value=15, max_value=300, value=30, step=5)
+        if st.button("Atualizar agora"):
             st.cache_data.clear()
+            st.rerun()
 
-    args = (
-        int(rsi_len),
-        int(ma_len),
-        include_extended,
-        closed_only,
-        candles_chart,
-        ncols,
-        rss_weights,
-        show_gex,
+    try:
+        data_map = fetch_and_process_data(
+            tickers=tuple(TICKERS),
+            rsi_len=int(rsi_len),
+            ma_len=int(ma_len),
+            include_extended=bool(include_extended),
+            closed_only=bool(closed_only),
+        )
+    except Exception as exc:
+        st.error(f"Erro ao carregar dados: {exc}")
+        return
+
+    acima_15m = sum(1 for df in data_map.values() if bool(df.iloc[-1]["Acima_Media"]))
+    total_15m = len(data_map)
+
+    ema30_vals = [
+        bool(df.iloc[-1]["Above_EMA8_30m"])
+        for df in data_map.values()
+        if pd.notna(df.iloc[-1].get("Above_EMA8_30m"))
+    ]
+    ema30_up = sum(1 for v in ema30_vals if v)
+    ema30_down = len(ema30_vals) - ema30_up
+
+    vwap_vals = [
+        bool(df.iloc[-1]["Above_VWAP_RTH"])
+        for df in data_map.values()
+        if pd.notna(df.iloc[-1].get("Above_VWAP_RTH"))
+    ]
+    vwap_up = sum(1 for v in vwap_vals if v)
+    vwap_down = len(vwap_vals) - vwap_up
+
+    z_vals = [
+        float(df.iloc[-1]["Z_Score_20d"])
+        for df in data_map.values()
+        if pd.notna(df.iloc[-1].get("Z_Score_20d")) and np.isfinite(df.iloc[-1].get("Z_Score_20d"))
+    ]
+    z_pos = sum(1 for z in z_vals if z > 0)
+    z_neg = sum(1 for z in z_vals if z < 0)
+
+    contributions: List[Tuple[str, float, float, float]] = []
+    for t in TICKERS:
+        if t not in data_map:
+            continue
+        last = data_map[t].iloc[-1]
+        z_raw = last.get("Z_Raw_20d", np.nan)
+        sign = -1.0 if t in INVERTED_TICKERS else 1.0
+        w_i = rss_weights.get(t, 1.0)
+        contributions.append((label(t), z_raw, sign, w_i))
+
+    rss_val, rss_regime, rss_color, rss_detail_df = calculate_risk_sentiment_score(contributions)
+    rss_eq_val, rss_eq_regime, rss_eq_color = calculate_unweighted_rss(rss_detail_df)
+
+    render_summary_panel(
+        acima_15m=acima_15m,
+        total_15m=total_15m,
+        ema30_up=ema30_up,
+        ema30_down=ema30_down,
+        vwap_up=vwap_up,
+        vwap_down=vwap_down,
+        z_pos=z_pos,
+        z_neg=z_neg,
+        rss_value=rss_val,
+        rss_regime=rss_regime,
+        rss_color=rss_color,
+        rss_eq_value=rss_eq_val,
+        rss_eq_regime=rss_eq_regime,
+        rss_eq_color=rss_eq_color,
     )
 
-    if auto_refresh:
-        @st.fragment(run_every=30)
-        def auto_updating_view():
-            render_dashboard(*args)
+    tab_overview, tab_charts, tab_rss, tab_gex = st.tabs([
+        "Tabela Consolidada",
+        "Gráficos 15M",
+        "Decomposição RSS",
+        "GEX 0DTE",
+    ])
 
-        auto_updating_view()
-    else:
-        render_dashboard(*args)
+    with tab_overview:
+        summary_df = build_summary_table(data_map)
+        stretch(st.dataframe, summary_df, hide_index=True)
+
+    with tab_charts:
+        selected_groups = st.multiselect(
+            "Grupos exibidos",
+            options=list(TICKER_GROUPS.keys()),
+            default=list(TICKER_GROUPS.keys()),
+        )
+        for grp in selected_groups:
+            grp_tickers = [t for t in TICKER_GROUPS[grp] if t in data_map]
+            if not grp_tickers:
+                continue
+            st.subheader(grp)
+            fig_grp = build_group_figure(grp_tickers, data_map, candles=int(candles), ncols=int(ncols))
+            stretch(st.plotly_chart, fig_grp)
+
+    with tab_rss:
+        if rss_detail_df.empty:
+            st.info("Sem dados suficientes para calcular o Risk Sentiment Score.")
+        else:
+            mode = st.radio(
+                "Tipo de contribuição exibida",
+                options=["Contrib. Pond.", "Contrib. s/ Pond."],
+                horizontal=True,
+            )
+            fig_rss = build_rss_contribution_figure(rss_detail_df, value_col=mode)
+            stretch(st.plotly_chart, fig_rss)
+            stretch(st.dataframe, rss_detail_df, hide_index=True)
+
+    with tab_gex:
+        render_gex_section()
+
+    if auto_refresh:
+        _time.sleep(int(refresh_sec))
+        st.rerun()
 
 
 if __name__ == "__main__":
