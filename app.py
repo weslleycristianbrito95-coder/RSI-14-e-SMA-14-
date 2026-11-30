@@ -148,6 +148,21 @@ def log_range_return(high: pd.Series, low: pd.Series) -> pd.Series:
         return np.log(rng / rng.shift(1))
 
 
+def _rss_regime(rss: float) -> Tuple[str, str]:
+    """Classifica o RSS em regime/cor (mesmos limiares para a versão ponderada e a sem ponderação)."""
+    if not np.isfinite(rss):
+        return "SEM DADOS", "#888888"
+    if rss > 1.0:
+        return "RISK-ON FORTE", UP
+    if rss >= 0.5:
+        return "RISK-ON MODERADO", UP
+    if rss > -0.5:
+        return "NEUTRO / MISTO", AMBER
+    if rss >= -1.0:
+        return "RISK-OFF MODERADO", DOWN
+    return "RISK-OFF FORTE", DOWN
+
+
 def calculate_risk_sentiment_score(
     contributions: List[Tuple[str, float, float, float]],
 ) -> Tuple[float, str, str, pd.DataFrame]:
@@ -169,16 +184,8 @@ def calculate_risk_sentiment_score(
     total_w = float(weights.sum())
     rss = float((weights * z_dir_arr).sum() / total_w)
 
-    if rss > 1.0:
-        regime, color = "RISK-ON FORTE", UP
-    elif rss >= 0.5:
-        regime, color = "RISK-ON MODERADO", UP
-    elif rss > -0.5:
-        regime, color = "NEUTRO / MISTO", AMBER
-    elif rss >= -1.0:
-        regime, color = "RISK-OFF MODERADO", DOWN
-    else:
-        regime, color = "RISK-OFF FORTE", DOWN
+    regime, color = _rss_regime(rss)
+    n_valid = len(valid)
 
     detail_df = pd.DataFrame([
         {
@@ -188,11 +195,21 @@ def calculate_risk_sentiment_score(
             "Z_raw": item[1],
             "s_i * Z_i": item[2] * item[1],
             "Contrib. Pond.": (item[3] * item[2] * item[1]) / total_w,
+            "Contrib. s/ Pond.": (item[2] * item[1]) / n_valid,
         }
         for item in valid
     ]).sort_values("Contrib. Pond.", ascending=False)
 
     return rss, regime, color, detail_df
+
+
+def calculate_unweighted_rss(detail_df: pd.DataFrame) -> Tuple[float, str, str]:
+    """RSS sem ponderação: média simples de s_i * Z_i sobre os mesmos ativos do RSS ponderado."""
+    if detail_df.empty:
+        return np.nan, "SEM DADOS", "#888888"
+    rss_eq = float(detail_df["s_i * Z_i"].mean())
+    regime, color = _rss_regime(rss_eq)
+    return rss_eq, regime, color
 
 
 def build_rss_contribution_figure(detail_df: pd.DataFrame) -> go.Figure:
@@ -545,6 +562,7 @@ def render_summary_panel(
     vwap_up: int, vwap_down: int,
     z_pos: int, z_neg: int,
     rss_value: float, rss_regime: str, rss_color: str,
+    rss_eq_value: float, rss_eq_regime: str, rss_eq_color: str,
 ) -> None:
     st.markdown(SUMMARY_CSS, unsafe_allow_html=True)
 
@@ -562,14 +580,18 @@ def render_summary_panel(
     verdict, vcolor = _verdict(score)
     now = datetime.now(TIMEZONE_BRT).strftime("%H:%M:%S")
     rss_txt = f"{rss_value:+.2f}" if np.isfinite(rss_value) else "–"
+    rss_eq_txt = f"{rss_eq_value:+.2f}" if np.isfinite(rss_eq_value) else "–"
 
     hero = (
         '<div class="vm-hero"><div class="vm-hero-top">'
         '<div><div class="vm-kicker">Viés agregado do mercado</div>'
         f'<div class="vm-verdict" style="color:{vcolor}">{verdict}</div></div>'
-        f'<div style="text-align:center"><div class="vm-kicker">Risk Sentiment Score (RSS)</div>'
+        f'<div style="text-align:center"><div class="vm-kicker">RSS ponderado</div>'
         f'<div class="vm-score" style="color:{rss_color}">{rss_txt}'
         f'<small style="display:block;font-size:.72rem;letter-spacing:.05em">{rss_regime}</small></div></div>'
+        f'<div style="text-align:center"><div class="vm-kicker">RSS sem ponderação</div>'
+        f'<div class="vm-score" style="color:{rss_eq_color}">{rss_eq_txt}'
+        f'<small style="display:block;font-size:.72rem;letter-spacing:.05em">{rss_eq_regime}</small></div></div>'
         f'<div style="text-align:right"><div class="vm-kicker">Placar · atualizado {now} BRT</div>'
         f'<div class="vm-score" style="color:{vcolor}">{score:.0f}<small> / 100</small></div></div></div>'
         f'<div class="vm-gauge"><div class="vm-marker" style="left:{score:.1f}%"></div></div>'
@@ -817,6 +839,7 @@ def render_dashboard(
     summary_df = pd.DataFrame(rows)
     total = len(summary_df)
     rss_val, rss_regime, rss_color, rss_detail_df = calculate_risk_sentiment_score(rss_inputs)
+    rss_eq_val, rss_eq_regime, rss_eq_color = calculate_unweighted_rss(rss_detail_df)
 
     render_summary_panel(
         int(acima_count), int(total),
@@ -824,6 +847,7 @@ def render_dashboard(
         int(vwap_above_count), int(vwap_below_count),
         int(z_pos), int(z_neg),
         rss_val, rss_regime, rss_color,
+        rss_eq_val, rss_eq_regime, rss_eq_color,
     )
 
     if not rss_detail_df.empty:
@@ -844,6 +868,7 @@ def render_dashboard(
                         "Z_raw": "{:+.2f}",
                         "s_i * Z_i": "{:+.2f}",
                         "Contrib. Pond.": "{:+.4f}",
+                        "Contrib. s/ Pond.": "{:+.4f}",
                     }),
                     hide_index=True,
                 )
