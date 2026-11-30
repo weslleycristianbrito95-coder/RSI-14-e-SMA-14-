@@ -28,15 +28,18 @@ def bs_gamma(spot: float, strike: float, t_years: float, r: float, sigma: float)
         return 0.0
     sqrt_t = np.sqrt(t_years)
     d1 = (np.log(spot / strike) + (r + 0.5 * sigma**2) * t_years) / (sigma * sqrt_t)
-    return float(norm.pdf(d1) / (spot * sigma * sqrt_t))
+    val = float(norm.pdf(d1) / (spot * sigma * sqrt_t))
+    return val if np.isfinite(val) else 0.0
 
 
-def _spot_price_yf(tk: yf.Ticker, expiry_str: str) -> float:
+def _spot_price_yf(tk: yf.Ticker, ticker_name: str) -> float:
     """Obtém o preço spot atual via fast_info ou histórico recente do Yahoo Finance."""
     try:
-        val = tk.fast_info.get("lastPrice") or tk.fast_info.get("previousClose")
-        if val is not None and np.isfinite(float(val)) and float(val) > 0:
-            return float(val)
+        info = tk.fast_info
+        for key in ("lastPrice", "regularMarketPrice", "previousClose"):
+            val = info.get(key) if hasattr(info, "get") else getattr(info, key, None)
+            if val is not None and np.isfinite(float(val)) and float(val) > 0:
+                return float(val)
     except Exception:
         pass
 
@@ -45,7 +48,7 @@ def _spot_price_yf(tk: yf.Ticker, expiry_str: str) -> float:
         closes = hist["Close"].dropna()
         if not closes.empty:
             return float(closes.iloc[-1])
-    raise ValueError(f"Sem preço spot válido para {expiry_str}")
+    raise ValueError(f"Sem preço spot válido para {ticker_name}")
 
 
 def _realized_vol_yf(tk: yf.Ticker, window: int = 20) -> float:
@@ -53,7 +56,7 @@ def _realized_vol_yf(tk: yf.Ticker, window: int = 20) -> float:
     hist = tk.history(period="2mo", interval="1d", auto_adjust=False)
     if hist.empty or "Close" not in hist.columns:
         return 0.20
-    rets = np.log(hist["Close"]).diff().dropna().tail(window)
+    rets = np.log(hist["Close"].replace(0, np.nan).dropna()).diff().dropna().tail(window)
     if len(rets) < 5:
         return 0.20
     vol = float(rets.std(ddof=1) * np.sqrt(252))
@@ -67,7 +70,7 @@ def fetch_intraday_net_gex_yf(
     max_expiries: int = 4,
 ) -> Tuple[pd.DataFrame, float]:
     """Busca a cadeia de opções no Yahoo Finance, calcula o Net GEX e o acumulado
-    ao longo do dia (ordenado por tempo/vencimento intradiário da sessão atual).
+    ao longo do dia (ordenado cronologicamente pelos buckets intradiários).
     """
     tk = yf.Ticker(ticker)
     spot = _spot_price_yf(tk, ticker)
@@ -75,12 +78,11 @@ def fetch_intraday_net_gex_yf(
 
     expirations = list(tk.options or [])
     if not expirations:
-        return pd.DataFrame(columns=["Net_GEX", "Cum_Net_GEX", "Call_GEX", "Put_GEX"]), spot
+        return pd.DataFrame(columns=["Call_GEX", "Put_GEX", "Net_GEX", "Cum_Net_GEX"]), spot
 
     now_ny = datetime.now(TIMEZONE_NY)
     today_str = now_ny.strftime("%Y-%m-%d")
 
-    # Prioriza vencimento de hoje (0DTE) se existir, senão usa os próximos vencimentos
     ordered_exps = sorted(expirations)
     if today_str in ordered_exps:
         selected_exps = [today_str] + [e for e in ordered_exps if e > today_str][: max_expiries - 1]
@@ -95,9 +97,7 @@ def fetch_intraday_net_gex_yf(
         except Exception:
             continue
 
-        exp_dt = datetime.strptime(exp_str, "%Y-%m-%d").replace(
-            hour=16, minute=0, second=0, tzinfo=TIMEZONE_NY
-        )
+        exp_dt = TIMEZONE_NY.localize(datetime.strptime(f"{exp_str} 16:00:00", "%Y-%m-%d %H:%M:%S"))
         t_years = max((exp_dt - now_ny).total_seconds() / (365.0 * 24 * 3600), 1.0 / (365.0 * 24))
 
         for side, df_opt, sign in (("call", chain.calls, 1.0), ("put", chain.puts, -1.0)):
@@ -105,59 +105,63 @@ def fetch_intraday_net_gex_yf(
                 continue
 
             for _, row in df_opt.iterrows():
-                strike = float(row.get("strike", np.nan))
-                oi = float(row.get("openInterest", 0.0) or 0.0)
-                iv = float(row.get("impliedVolatility", 0.0) or 0.0)
-                if not np.isfinite(strike) or oi <= 0:
+                try:
+                    strike = float(row.get("strike", np.nan))
+                    oi_raw = row.get("openInterest", 0.0)
+                    iv_raw = row.get("impliedVolatility", 0.0)
+                    oi = float(oi_raw) if pd.notna(oi_raw) else 0.0
+                    iv = float(iv_raw) if pd.notna(iv_raw) else 0.0
+                except (TypeError, ValueError):
                     continue
 
-                sigma = iv if iv > 0.005 else fallback_vol
+                if not np.isfinite(strike) or not np.isfinite(oi) or oi <= 0:
+                    continue
+
+                sigma = iv if (np.isfinite(iv) and iv > 0.005) else fallback_vol
                 gamma = bs_gamma(spot, strike, t_years, risk_free_rate, sigma)
-
-                # Convenção clássica de GEX em dólares por 1% de movimento no spot:
-                # gamma * OI * 100 * (spot^2) * 0.01
                 gex_val = sign * gamma * oi * 100.0 * (spot**2) * 0.01
+                if not np.isfinite(gex_val):
+                    continue
 
-                # Usa o timestamp da última atualização do contrato dentro da sessão de hoje,
-                # ou o horário de referência em NY se não houver timestamp intradiário válido.
-                last_trade = row.get("lastTradeDate")
                 ts_ny = now_ny
+                last_trade = row.get("lastTradeDate")
                 if pd.notna(last_trade):
-                    ts_pd = pd.Timestamp(last_trade)
-                    if ts_pd.tzinfo is None:
-                        ts_pd = ts_pd.tz_localize("UTC")
-                    ts_ny = ts_pd.tz_convert(TIMEZONE_NY).to_pydatetime()
+                    try:
+                        ts_pd = pd.Timestamp(last_trade)
+                        if pd.notna(ts_pd):
+                            if ts_pd.tzinfo is None:
+                                ts_pd = ts_pd.tz_localize("UTC")
+                            ts_ny = ts_pd.tz_convert(TIMEZONE_NY).to_pydatetime()
+                    except Exception:
+                        ts_ny = now_ny
 
                 rows.append({
                     "timestamp": ts_ny,
                     "date_ny": ts_ny.strftime("%Y-%m-%d"),
-                    "strike": strike,
                     "side": side,
                     "gex": gex_val,
                 })
 
     if not rows:
-        return pd.DataFrame(columns=["Net_GEX", "Cum_Net_GEX", "Call_GEX", "Put_GEX"]), spot
+        return pd.DataFrame(columns=["Call_GEX", "Put_GEX", "Net_GEX", "Cum_Net_GEX"]), spot
 
     df_raw = pd.DataFrame(rows)
 
-    # Filtra apenas registros do dia atual em NY (se houver); caso contrário, usa o dia mais recente
     today_df = df_raw[df_raw["date_ny"] == today_str]
     if today_df.empty:
         latest_day = df_raw["date_ny"].max()
         today_df = df_raw[df_raw["date_ny"] == latest_day]
 
-    # Agrupa por intervalos de 15 minutos ao longo do dia para acompanhar a soma no tempo
     s = today_df.copy()
     s["bucket"] = pd.to_datetime(s["timestamp"]).dt.floor("15min")
 
-    calls_bucket = s[s["side"] == "call"].groupby("bucket")["gex"].sum()
-    puts_bucket = s[s["side"] == "put"].groupby("bucket")["gex"].sum()
+    calls_bucket = s[s["side"] == "call"].groupby("bucket")["gex"].sum().sort_index()
+    puts_bucket = s[s["side"] == "put"].groupby("bucket")["gex"].sum().sort_index()
 
-    all_buckets = sorted(s["bucket"].unique())
-    out = pd.DataFrame(index=pd.DatetimeIndex(all_buckets, name="timestamp"))
-    out["Call_GEX"] = out.index.map(calls_bucket).fillna(0.0)
-    out["Put_GEX"] = out.index.map(puts_bucket).fillna(0.0)
+    all_buckets = pd.DatetimeIndex(sorted(s["bucket"].unique()), name="timestamp")
+    out = pd.DataFrame(index=all_buckets)
+    out["Call_GEX"] = calls_bucket.reindex(all_buckets).fillna(0.0).to_numpy()
+    out["Put_GEX"] = puts_bucket.reindex(all_buckets).fillna(0.0).to_numpy()
     out["Net_GEX"] = out["Call_GEX"] + out["Put_GEX"]
     out["Cum_Net_GEX"] = out["Net_GEX"].cumsum()
 
@@ -170,9 +174,18 @@ def build_net_gex_cumulative_figure(df_gex: pd.DataFrame, ticker: str, spot: flo
     """
     fig = make_subplots(specs=[[{"secondary_y": True}]])
 
-    x_labels = df_gex.index.strftime("%H:%M")
-    net_vals = df_gex["Net_GEX"].to_numpy()
-    cum_vals = df_gex["Cum_Net_GEX"].to_numpy()
+    if df_gex.empty:
+        fig.update_layout(
+            title=f"{ticker} — Net GEX e Acumulado no Dia (Sem dados intradiários)",
+            height=340,
+            template="plotly_dark",
+        )
+        return fig
+
+    ordered_df = df_gex.sort_index()
+    x_labels = ordered_df.index.strftime("%H:%M")
+    net_vals = ordered_df["Net_GEX"].to_numpy()
+    cum_vals = ordered_df["Cum_Net_GEX"].to_numpy()
     bar_colors = [UP if v >= 0 else DOWN for v in net_vals]
 
     fig.add_trace(
