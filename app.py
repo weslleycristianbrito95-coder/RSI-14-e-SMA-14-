@@ -148,21 +148,6 @@ def log_range_return(high: pd.Series, low: pd.Series) -> pd.Series:
         return np.log(rng / rng.shift(1))
 
 
-def _rss_regime(rss: float) -> Tuple[str, str]:
-    """Classifica o RSS em regime/cor (mesmos limiares para a versão ponderada e a sem ponderação)."""
-    if not np.isfinite(rss):
-        return "SEM DADOS", "#888888"
-    if rss > 1.0:
-        return "RISK-ON FORTE", UP
-    if rss >= 0.5:
-        return "RISK-ON MODERADO", UP
-    if rss > -0.5:
-        return "NEUTRO / MISTO", AMBER
-    if rss >= -1.0:
-        return "RISK-OFF MODERADO", DOWN
-    return "RISK-OFF FORTE", DOWN
-
-
 def calculate_risk_sentiment_score(
     contributions: List[Tuple[str, float, float, float]],
 ) -> Tuple[float, str, str, pd.DataFrame]:
@@ -184,8 +169,16 @@ def calculate_risk_sentiment_score(
     total_w = float(weights.sum())
     rss = float((weights * z_dir_arr).sum() / total_w)
 
-    regime, color = _rss_regime(rss)
-    n_valid = len(valid)
+    if rss > 1.0:
+        regime, color = "RISK-ON FORTE", UP
+    elif rss >= 0.5:
+        regime, color = "RISK-ON MODERADO", UP
+    elif rss > -0.5:
+        regime, color = "NEUTRO / MISTO", AMBER
+    elif rss >= -1.0:
+        regime, color = "RISK-OFF MODERADO", DOWN
+    else:
+        regime, color = "RISK-OFF FORTE", DOWN
 
     detail_df = pd.DataFrame([
         {
@@ -195,7 +188,6 @@ def calculate_risk_sentiment_score(
             "Z_raw": item[1],
             "s_i * Z_i": item[2] * item[1],
             "Contrib. Pond.": (item[3] * item[2] * item[1]) / total_w,
-            "Contrib. s/ Pond.": (item[2] * item[1]) / n_valid,
         }
         for item in valid
     ]).sort_values("Contrib. Pond.", ascending=False)
@@ -203,36 +195,21 @@ def calculate_risk_sentiment_score(
     return rss, regime, color, detail_df
 
 
-def calculate_unweighted_rss(detail_df: pd.DataFrame) -> Tuple[float, str, str]:
-    """RSS sem ponderação: média simples de s_i * Z_i sobre os mesmos ativos do RSS ponderado."""
-    if detail_df.empty:
-        return np.nan, "SEM DADOS", "#888888"
-    rss_eq = float(detail_df["s_i * Z_i"].mean())
-    regime, color = _rss_regime(rss_eq)
-    return rss_eq, regime, color
+def build_rss_contribution_figure(detail_df: pd.DataFrame) -> go.Figure:
+    """Gráfico horizontal com os 12 maiores contribuintes positivos e negativos do RSS_t."""
+    ordered = pd.concat([
+        detail_df.sort_values("Contrib. Pond.", ascending=False).head(6),
+        detail_df.sort_values("Contrib. Pond.", ascending=True).head(6),
+    ]).drop_duplicates(subset=["Ativo"]).sort_values("Contrib. Pond.", ascending=True)
 
-
-def build_rss_contribution_figure(
-    detail_df: pd.DataFrame, value_col: str = "Contrib. Pond."
-) -> go.Figure:
-    """Gráfico horizontal com TODOS os ativos do RSS_t, ordenados por contribuição.
-    `value_col`: "Contrib. Pond." (ponderado) ou "Contrib. s/ Pond." (sem ponderação)."""
-    ordered = detail_df.sort_values(value_col, ascending=True)
-    n_assets = len(ordered)
-    axis_title = (
-        "Contribuição Ponderada para RSS_t"
-        if value_col == "Contrib. Pond."
-        else "Contribuição sem Ponderação para RSS_t"
-    )
-
-    colors = [UP if v >= 0 else DOWN for v in ordered[value_col]]
+    colors = [UP if v >= 0 else DOWN for v in ordered["Contrib. Pond."]]
     fig = go.Figure(
         go.Bar(
-            x=ordered[value_col],
+            x=ordered["Contrib. Pond."],
             y=ordered["Ativo"],
             orientation="h",
             marker=dict(color=colors),
-            text=[f"{v:+.4f}" for v in ordered[value_col]],
+            text=[f"{v:+.4f}" for v in ordered["Contrib. Pond."]],
             textposition="outside",
             hovertemplate=(
                 "<b>%{y}</b><br>"
@@ -242,22 +219,13 @@ def build_rss_contribution_figure(
     )
     fig.add_vline(x=0, line_width=1, line_dash="dash", line_color="rgba(255,255,255,0.25)")
     fig.update_layout(
-        height=max(320, 22 * n_assets + 70),
+        height=320,
         template="plotly_dark",
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(255,255,255,0.02)",
         margin=dict(l=10, r=55, t=24, b=10),
-        xaxis=dict(title=axis_title, gridcolor="rgba(255,255,255,0.06)"),
-        yaxis=dict(
-            title="",
-            type="category",
-            categoryorder="array",
-            categoryarray=list(ordered["Ativo"]),
-            tickmode="array",
-            tickvals=list(ordered["Ativo"]),
-            ticktext=list(ordered["Ativo"]),
-            tickfont=dict(size=10),
-        ),
+        xaxis=dict(title="Contribuição Ponderada para RSS_t", gridcolor="rgba(255,255,255,0.06)"),
+        yaxis=dict(title=""),
         font=dict(size=11),
     )
     return fig
@@ -570,7 +538,6 @@ def render_summary_panel(
     vwap_up: int, vwap_down: int,
     z_pos: int, z_neg: int,
     rss_value: float, rss_regime: str, rss_color: str,
-    rss_eq_value: float, rss_eq_regime: str, rss_eq_color: str,
 ) -> None:
     st.markdown(SUMMARY_CSS, unsafe_allow_html=True)
 
@@ -588,18 +555,14 @@ def render_summary_panel(
     verdict, vcolor = _verdict(score)
     now = datetime.now(TIMEZONE_BRT).strftime("%H:%M:%S")
     rss_txt = f"{rss_value:+.2f}" if np.isfinite(rss_value) else "–"
-    rss_eq_txt = f"{rss_eq_value:+.2f}" if np.isfinite(rss_eq_value) else "–"
 
     hero = (
         '<div class="vm-hero"><div class="vm-hero-top">'
         '<div><div class="vm-kicker">Viés agregado do mercado</div>'
         f'<div class="vm-verdict" style="color:{vcolor}">{verdict}</div></div>'
-        f'<div style="text-align:center"><div class="vm-kicker">RSS ponderado</div>'
+        f'<div style="text-align:center"><div class="vm-kicker">Risk Sentiment Score (RSS)</div>'
         f'<div class="vm-score" style="color:{rss_color}">{rss_txt}'
         f'<small style="display:block;font-size:.72rem;letter-spacing:.05em">{rss_regime}</small></div></div>'
-        f'<div style="text-align:center"><div class="vm-kicker">RSS sem ponderação</div>'
-        f'<div class="vm-score" style="color:{rss_eq_color}">{rss_eq_txt}'
-        f'<small style="display:block;font-size:.72rem;letter-spacing:.05em">{rss_eq_regime}</small></div></div>'
         f'<div style="text-align:right"><div class="vm-kicker">Placar · atualizado {now} BRT</div>'
         f'<div class="vm-score" style="color:{vcolor}">{score:.0f}<small> / 100</small></div></div></div>'
         f'<div class="vm-gauge"><div class="vm-marker" style="left:{score:.1f}%"></div></div>'
@@ -847,7 +810,6 @@ def render_dashboard(
     summary_df = pd.DataFrame(rows)
     total = len(summary_df)
     rss_val, rss_regime, rss_color, rss_detail_df = calculate_risk_sentiment_score(rss_inputs)
-    rss_eq_val, rss_eq_regime, rss_eq_color = calculate_unweighted_rss(rss_detail_df)
 
     render_summary_panel(
         int(acima_count), int(total),
@@ -855,23 +817,15 @@ def render_dashboard(
         int(vwap_above_count), int(vwap_below_count),
         int(z_pos), int(z_neg),
         rss_val, rss_regime, rss_color,
-        rss_eq_val, rss_eq_regime, rss_eq_color,
     )
 
     if not rss_detail_df.empty:
         with st.expander("Detalhe e Contribuição do Risk Sentiment Score (RSS_t)"):
             col_chart, col_tbl = st.columns([1.15, 1.0])
             with col_chart:
-                chart_mode = st.radio(
-                    "Visualização do gráfico",
-                    options=["Ponderado", "Sem ponderação"],
-                    horizontal=True,
-                    key="rss_chart_mode",
-                )
-                chart_col = "Contrib. Pond." if chart_mode == "Ponderado" else "Contrib. s/ Pond."
                 stretch(
                     st.plotly_chart,
-                    build_rss_contribution_figure(rss_detail_df, chart_col),
+                    build_rss_contribution_figure(rss_detail_df),
                     key="chart_rss_contrib",
                     config={"displayModeBar": False},
                 )
@@ -883,7 +837,6 @@ def render_dashboard(
                         "Z_raw": "{:+.2f}",
                         "s_i * Z_i": "{:+.2f}",
                         "Contrib. Pond.": "{:+.4f}",
-                        "Contrib. s/ Pond.": "{:+.4f}",
                     }),
                     hide_index=True,
                 )
