@@ -1,11 +1,14 @@
+import html
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import pytz
+import requests
 import streamlit as st
 import yfinance as yf
 
@@ -755,6 +758,173 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
 
 
 # ----------------------------------------------------------------------------
+# GEX 0DTE (Cboe, cotações com atraso)
+# ----------------------------------------------------------------------------
+# roots = prefixos OCC aceitos para 0DTE (SPXW e NDXP liquidam no fechamento, PM-settled)
+GEX_ASSETS: Dict[str, Dict[str, object]] = {
+    "SPX": {"url": "https://cdn.cboe.com/api/global/delayed_quotes/options/_SPX.json", "roots": {"SPXW"}},
+    "SPY": {"url": "https://cdn.cboe.com/api/global/delayed_quotes/options/SPY.json", "roots": {"SPY"}},
+    "NDX": {"url": "https://cdn.cboe.com/api/global/delayed_quotes/options/_NDX.json", "roots": {"NDXP"}},
+    "QQQ": {"url": "https://cdn.cboe.com/api/global/delayed_quotes/options/QQQ.json", "roots": {"QQQ"}},
+}
+GEX_CONTRACT_MULTIPLIER = 100
+
+
+def _gex_today_ny() -> str:
+    """Data de hoje em Nova York no formato OCC (YYMMDD)."""
+    return datetime.now(TIMEZONE_NY).strftime("%y%m%d")
+
+
+def compute_gex_0dte(ativo: str, payload: dict, today: str) -> Dict[str, object]:
+    """Calcula Call/Put/Net GEX das opções que vencem hoje (0DTE) a partir do JSON da Cboe.
+    GEX por contrato = gamma * OI * volume * 100 * spot^2 * 0,01 (calls somam, puts subtraem).
+    """
+    roots = GEX_ASSETS[ativo]["roots"]
+    data = payload["data"]
+    # VALIDAR: confirme qual campo traz o preço intraday no seu JSON.
+    spot = float(data.get("current_price") or data["close"])
+
+    call_gex = put_gex = 0.0
+    contratos = 0
+    for op in data["options"]:
+        sym = op.get("option", "")
+        if len(sym) < 16:
+            continue
+        # Formato OCC: ROOT + YYMMDD + C/P + strike*1000 (8 dígitos)
+        root, exp, tipo = sym[:-15], sym[-15:-9], sym[-9]
+        if root not in roots or exp != today:
+            continue
+
+        gamma = float(op.get("gamma") or 0)
+        oi = float(op.get("open_interest") or 0)
+        vol = float(op.get("volume") or 0)
+        if gamma <= 0 or oi <= 0 or vol <= 0:
+            continue
+
+        gex = gamma * oi * vol * GEX_CONTRACT_MULTIPLIER * spot**2 * 0.01
+        if tipo == "C":
+            call_gex += gex
+        elif tipo == "P":
+            put_gex -= gex
+        else:
+            continue
+        contratos += 1
+
+    return {
+        "Ativo": ativo, "Spot": spot,
+        "Call_GEX": call_gex, "Put_GEX": put_gex, "Net_GEX": call_gex + put_gex,
+        "Contratos": contratos, "Data_NY": today,
+    }
+
+
+def _fetch_gex_one(ativo: str, today: str) -> Dict[str, object]:
+    cfg = GEX_ASSETS[ativo]
+    resp = requests.get(str(cfg["url"]), headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+    resp.raise_for_status()
+    return compute_gex_0dte(ativo, resp.json(), today)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_gex_0dte() -> Tuple[List[Dict[str, object]], Dict[str, str]]:
+    """Baixa os 4 ativos em paralelo. Retorna (linhas_ok, {ativo: erro})."""
+    today = _gex_today_ny()
+    rows: List[Dict[str, object]] = []
+    errors: Dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=len(GEX_ASSETS)) as pool:
+        futures = {a: pool.submit(_fetch_gex_one, a, today) for a in GEX_ASSETS}
+        for ativo, fut in futures.items():
+            try:
+                rows.append(fut.result())
+            except Exception as exc:
+                errors[ativo] = f"{type(exc).__name__}: {str(exc)[:60]}"
+    return rows, errors
+
+
+def _fmt_gex(v: float) -> str:
+    if v is None or not np.isfinite(v):
+        return "–"
+    sign = "-" if v < 0 else ""
+    a = abs(v)
+    for div, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if a >= div:
+            return f"{sign}${a / div:.2f}{suffix}"
+    return f"{sign}${a:,.0f}"
+
+
+def _gex_card(ativo: str, row: Optional[Dict[str, object]], err: Optional[str]) -> str:
+    head = f'<div class="vm-card"><div class="vm-card-title">{ativo} · 0DTE</div>'
+    if row is None:
+        return (
+            head + '<div class="vm-card-sub">Indisponível agora</div>'
+            '<div class="vm-pct" style="color:#888888">–</div>'
+            f'<div class="vm-legend"><span>{html.escape(err or "sem resposta")}</span></div></div>'
+        )
+    if int(row["Contratos"]) == 0:
+        return (
+            head + '<div class="vm-card-sub">Sem opções 0DTE com gamma, OI e volume hoje</div>'
+            '<div class="vm-pct" style="color:#888888">–</div></div>'
+        )
+
+    call, put, net = float(row["Call_GEX"]), float(row["Put_GEX"]), float(row["Net_GEX"])
+    total = call + abs(put)
+    pct_call = call / total * 100.0 if total > 0 else 50.0
+    if net > 0:
+        color, badge = UP, "GAMMA POSITIVO"
+    elif net < 0:
+        color, badge = DOWN, "GAMMA NEGATIVO"
+    else:
+        color, badge = AMBER, "NEUTRO"
+
+    return (
+        head
+        + f'<div class="vm-card-sub">Spot {float(row["Spot"]):,.2f} · {int(row["Contratos"])} contratos</div>'
+        f'<div><span class="vm-pct" style="color:{color}">{_fmt_gex(net)}</span>'
+        f'<span class="vm-count">{badge}</span></div>'
+        f'<div class="vm-bar"><div style="width:{pct_call:.1f}%;background:{UP}"></div>'
+        f'<div style="width:{100 - pct_call:.1f}%;background:{DOWN}"></div></div>'
+        f'<div class="vm-legend"><span style="color:{UP}">▲ Call {_fmt_gex(call)}</span>'
+        f'<span style="color:{DOWN}">▼ Put {_fmt_gex(put)}</span></div></div>'
+    )
+
+
+def render_gex_panel() -> None:
+    st.subheader("GEX 0DTE · SPX · SPY · NDX · QQQ")
+    try:
+        rows, errors = fetch_gex_0dte()
+    except Exception:
+        st.warning("Não foi possível obter os dados da Cboe agora.")
+        return
+
+    by_asset = {str(r["Ativo"]): r for r in rows}
+    cols = st.columns(len(GEX_ASSETS))
+    for col, ativo in zip(cols, GEX_ASSETS):
+        col.markdown(_gex_card(ativo, by_asset.get(ativo), errors.get(ativo)), unsafe_allow_html=True)
+
+    if rows:
+        with st.expander("Detalhe do GEX 0DTE"):
+            df_gex = pd.DataFrame(rows)[
+                ["Ativo", "Spot", "Call_GEX", "Put_GEX", "Net_GEX", "Contratos", "Data_NY"]
+            ]
+            stretch(
+                st.dataframe,
+                df_gex.style.format({
+                    "Spot": "{:,.2f}",
+                    "Call_GEX": "{:,.0f}",
+                    "Put_GEX": "{:,.0f}",
+                    "Net_GEX": "{:,.0f}",
+                }),
+                hide_index=True,
+            )
+
+    st.caption(
+        "Fonte: cotações atrasadas da Cboe, apenas opções que vencem hoje (data de Nova York). "
+        "GEX = gamma × OI × volume × 100 × spot² × 0,01; calls positivas e puts negativas. "
+        "Convenção usual de leitura (assume dealers comprados em calls e vendidos em puts, uma hipótese "
+        "de posicionamento e não um dado observado): Net > 0 tende a amortecer movimentos, Net < 0 a amplificá-los."
+    )
+
+
+# ----------------------------------------------------------------------------
 # Dashboard
 # ----------------------------------------------------------------------------
 def render_dashboard(
@@ -765,6 +935,7 @@ def render_dashboard(
     candles_chart: int,
     ncols: int,
     rss_weights: Dict[str, float],
+    show_gex: bool = True,
 ) -> None:
     try:
         with st.spinner("Atualizando cotações..."):
@@ -898,6 +1069,9 @@ def render_dashboard(
                     hide_index=True,
                 )
 
+    if show_gex:
+        render_gex_panel()
+
     missing = [label(t) for t in TICKERS if t not in data_map]
     if missing:
         st.caption(f"Sem dados suficientes agora: {', '.join(missing)}")
@@ -978,6 +1152,7 @@ def main() -> None:
         include_extended = st.checkbox("Incluir Pré / After-Market", value=False)
         closed_only = st.checkbox("Somente candles fechados (sem repaint)", value=True)
         auto_refresh = st.checkbox("Auto-atualizar (30s)", value=True)
+        show_gex = st.checkbox("Mostrar GEX 0DTE (Cboe)", value=True)
         candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=78)
         ncols = st.slider("Colunas de gráficos", min_value=2, max_value=4, value=3)
 
@@ -1013,6 +1188,7 @@ def main() -> None:
         candles_chart,
         ncols,
         rss_weights,
+        show_gex,
     )
 
     if auto_refresh:
