@@ -1,13 +1,5 @@
-"""
-Painel unificado: Viés Macro 15M (RSI vs SMA, RSS, VWAP, EMA, Z-Score) + GEX (Call Wall / Put Wall)
-Pronto para deploy via GitHub (Streamlit Community Cloud): arquivo principal = app.py
-"""
-
-from dataclasses import dataclass
 from datetime import datetime, time
-import time as _time
-from typing import Dict, List, Optional, Tuple
-from zoneinfo import ZoneInfo
+from typing import Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
@@ -16,10 +8,9 @@ from plotly.subplots import make_subplots
 import pytz
 import streamlit as st
 import yfinance as yf
-from scipy.stats import norm
 
 st.set_page_config(
-    page_title="Viés Macro 15M + GEX",
+    page_title="Viés Macro 15M — RSI vs SMA",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -34,10 +25,9 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# ============================================================================
-# PARTE 1 — VIÉS MACRO 15M
-# ============================================================================
-
+# ----------------------------------------------------------------------------
+# Universo
+# ----------------------------------------------------------------------------
 TICKER_GROUPS: Dict[str, list] = {
     "Índices & ETFs": [
         "^GSPC", "^DJI", "^RUT", "^NDX",
@@ -225,7 +215,8 @@ def calculate_unweighted_rss(detail_df: pd.DataFrame) -> Tuple[float, str, str]:
 def build_rss_contribution_figure(
     detail_df: pd.DataFrame, value_col: str = "Contrib. Pond."
 ) -> go.Figure:
-    """Gráfico horizontal com TODOS os ativos do RSS_t, ordenados por contribuição."""
+    """Gráfico horizontal com TODOS os ativos do RSS_t, ordenados por contribuição.
+    `value_col`: "Contrib. Pond." (ponderado) ou "Contrib. s/ Pond." (sem ponderação)."""
     ordered = detail_df.sort_values(value_col, ascending=True)
     n_assets = len(ordered)
     axis_title = (
@@ -285,6 +276,7 @@ def build_rss_contribution_figure(
 def _is_ny_rth_open(now_ny: pd.Timestamp) -> bool:
     if now_ny.weekday() >= 5:
         return False
+    # CORREÇÃO: o pregão regular termina às 16:00 (última barra de 1m é 15:59).
     return RTH_OPEN_ET <= now_ny.time() < RTH_CLOSE_ET
 
 
@@ -295,8 +287,9 @@ def calculate_rth_anchored_vwap(
     closed_only: bool,
     is_inverted: bool,
 ) -> Tuple[float, object]:
-    """VWAP ancorada no candle de 1 minuto de abertura da sessão RTH (09:30 ET),
-    apenas para ativos com volume confiável."""
+    """Calcula a VWAP ancorada no candle de 1 minuto de abertura da sessão RTH (09:30 ET)
+    apenas para ativos com volume confiável.
+    """
     if ticker not in VWAP_ELIGIBLE_TICKERS:
         return np.nan, np.nan
 
@@ -319,6 +312,7 @@ def calculate_rth_anchored_vwap(
     if d.empty:
         return np.nan, np.nan
 
+    # CORREÇÃO: exclui a barra rotulada 16:00 (já é após o fechamento regular).
     rth_all = d[(d.index.time >= RTH_OPEN_ET) & (d.index.time < RTH_CLOSE_ET)]
     if rth_all.empty:
         return np.nan, np.nan
@@ -425,6 +419,9 @@ def fetch_and_process_data(
                 if len(pct_live.dropna()) >= 1:
                     daily_change_pct = float(pct_live.dropna().iloc[-1])
 
+                # CORREÇÃO: a data da barra diária é tratada como data de calendário,
+                # sem converter um índice naive de UTC para NY (o que deslocava a barra
+                # para o dia anterior e deixava o pregão parcial de hoje entrar no Z-Score).
                 df_z = df_d
                 if closed_only:
                     idx = df_d.index
@@ -640,7 +637,7 @@ def render_summary_panel(
 
 
 # ----------------------------------------------------------------------------
-# Gráficos (RSI)
+# Gráficos
 # ----------------------------------------------------------------------------
 def fmt_price(ticker: str, price: float) -> str:
     if pd.isna(price):
@@ -758,7 +755,7 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
 
 
 # ----------------------------------------------------------------------------
-# Dashboard Macro
+# Dashboard
 # ----------------------------------------------------------------------------
 def render_dashboard(
     rsi_len: int,
@@ -971,316 +968,11 @@ def render_dashboard(
             stretch(st.plotly_chart, fig, key=f"chart_{group}", config={"displayModeBar": False})
 
 
-# ============================================================================
-# PARTE 2 — GEX (Gamma Exposure) com Call Wall e Put Wall
-# ============================================================================
-# Metodologia:
-#   Gamma (BSM) = e^(-qT) * N'(d1) / (S * sigma * sqrt(T))
-#   Call GEX = +Gamma * OI * 100 * S^2 * 0.01
-#   Put  GEX = -Gamma * OI * 100 * S^2 * 0.01
-#   Call Wall = strike com maior Call GEX; Put Wall = strike com Put GEX mais negativo.
-#   Walls agregam os vencimentos buscados (até max_expirations).
-
-GEX_TICKERS = ["QQQ", "^NDX", "^SPX", "SPY"]
-MARKET_TZ = ZoneInfo("America/New_York")
-MARKET_CLOSE = time(16, 0, 0)  # opções expiram às 16h ET (não à meia-noite)
-
-
-@dataclass(frozen=True)
-class AssetGEXMetrics:
-    ticker: str
-    spot_price: float
-    gex_total: float
-    call_wall_strike: float
-    call_wall_gex: float
-    put_wall_strike: float
-    put_wall_gex: float
-    detail_df: pd.DataFrame
-    error: str = ""
-
-
-def bs_gamma_vec(S: float, K: np.ndarray, T: float, r: float, sigma: np.ndarray, q: float = 0.0) -> np.ndarray:
-    """Gamma Black-Scholes-Merton vetorizado. Retorna 0.0 onde o cálculo é inválido/não finito."""
-    K = np.asarray(K, dtype=float)
-    sigma = np.asarray(sigma, dtype=float)
-    valid = (T > 1e-5) & (S > 0.0) & (K > 0.0) & (sigma > 1e-4)
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        d1 = (np.log(S / K) + (r - q + 0.5 * sigma**2) * T) / (sigma * np.sqrt(T))
-        gamma = (np.exp(-q * T) * norm.pdf(d1)) / (S * sigma * np.sqrt(T))
-    return np.where(valid & np.isfinite(gamma), gamma, 0.0)
-
-
-def get_dividend_yield(tk: "yf.Ticker", ticker_symbol: str) -> float:
-    """Dividend yield anualizado (fração), best-effort. Fallback 0.0.
-    Versões recentes do yfinance retornam 'dividendYield' em % (ex.: 0.44 = 0,44%);
-    valores > 0.2 são tratados como percentual e divididos por 100."""
-    if ticker_symbol.startswith("^"):
-        return 0.0
-    try:
-        info = tk.info
-        q = info.get("dividendYield")
-        if q is None:
-            q = info.get("trailingAnnualDividendYield")
-        if q is None:
-            return 0.0
-        q = float(q)
-        if q > 0.2:
-            q /= 100.0
-        return q
-    except Exception:
-        return 0.0
-
-
-def calculate_asset_gex(
-    ticker_symbol: str,
-    r: float = 0.045,
-    q: Optional[float] = None,
-    max_expirations: Optional[int] = 4,
-    use_volume_weighting: bool = False,
-) -> AssetGEXMetrics:
-    def empty(spot: float = 0.0, df: Optional[pd.DataFrame] = None, err: str = "") -> AssetGEXMetrics:
-        return AssetGEXMetrics(
-            ticker_symbol, spot, 0.0, 0.0, 0.0, 0.0, 0.0,
-            df if df is not None else pd.DataFrame(), err,
-        )
-
-    def attempt(fn, tries: int = 3):
-        """Executa fn com tentativas e espera crescente (Yahoo costuma limitar requisições)."""
-        last_exc: Optional[Exception] = None
-        for i in range(tries):
-            try:
-                return fn()
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                _time.sleep(1.5 * (i + 1))
-        raise last_exc  # type: ignore[misc]
-
-    tk = yf.Ticker(ticker_symbol)
-    try:
-        history = attempt(lambda: tk.history(period="5d"))
-        if history is None or history.empty or history["Close"].dropna().empty:
-            return empty(err="Sem histórico de preço (Yahoo retornou vazio)")
-        spot = float(history["Close"].dropna().iloc[-1])
-    except Exception as exc:  # noqa: BLE001
-        return empty(err=f"Falha ao obter preço: {type(exc).__name__}: {exc}")
-
-    if q is None:
-        q = get_dividend_yield(tk, ticker_symbol)
-
-    try:
-        expirations = tk.options
-    except Exception:
-        expirations = ()
-    if not expirations:
-        return empty(spot)
-    if max_expirations is not None:
-        expirations = expirations[:max_expirations]
-
-    now = datetime.now(MARKET_TZ)
-    frames: List[pd.DataFrame] = []
-
-    for exp in expirations:
-        try:
-            chain = tk.option_chain(exp)
-        except Exception:
-            continue
-
-        exp_date = datetime.combine(
-            datetime.strptime(exp, "%Y-%m-%d").date(), MARKET_CLOSE, tzinfo=MARKET_TZ
-        )
-        days_to_exp = max((exp_date - now).total_seconds() / 86400.0, 0.001)
-        T = days_to_exp / 365.0
-
-        for opt_type, df_side in (("call", chain.calls), ("put", chain.puts)):
-            if df_side is None or df_side.empty:
-                continue
-            d = df_side[["strike", "impliedVolatility", "openInterest", "volume"]].copy()
-            d["openInterest"] = d["openInterest"].fillna(0).astype(float)
-            d["volume"] = d["volume"].fillna(0).astype(float)
-            d = d[(d["impliedVolatility"] > 0.001) & (d["openInterest"] > 0)]
-            if d.empty:
-                continue
-
-            gamma = bs_gamma_vec(spot, d["strike"].to_numpy(), T, r, d["impliedVolatility"].to_numpy(), q)
-            weight = (d["volume"] * d["openInterest"]).to_numpy() if use_volume_weighting else d["openInterest"].to_numpy()
-            mult = 0.01 * (spot**2) * 100 * weight
-            sign = 1.0 if opt_type == "call" else -1.0
-
-            out = pd.DataFrame({
-                "ticker": ticker_symbol,
-                "expiration": exp,
-                "strike": d["strike"].to_numpy(),
-                "type": opt_type,
-                "iv": d["impliedVolatility"].to_numpy(),
-                "oi": d["openInterest"].to_numpy(),
-                "volume": d["volume"].to_numpy(),
-                "gamma": gamma,
-                "gex": sign * gamma * mult,
-            })
-            frames.append(out[out["gamma"] > 0.0])
-
-    if not frames:
-        return empty(spot)
-    df_detail = pd.concat(frames, ignore_index=True)
-    if df_detail.empty:
-        return empty(spot, df_detail)
-
-    gex_total = float(df_detail["gex"].sum())
-    pivot = df_detail.groupby(["strike", "type"])["gex"].sum().unstack(fill_value=0.0)
-
-    call_wall_strike = call_wall_gex = put_wall_strike = put_wall_gex = 0.0
-    if "call" in pivot.columns and not pivot["call"].empty:
-        call_wall_strike = float(pivot["call"].idxmax())
-        call_wall_gex = float(pivot["call"].max())
-    if "put" in pivot.columns and not pivot["put"].empty:
-        put_wall_strike = float(pivot["put"].idxmin())
-        put_wall_gex = float(pivot["put"].min())
-
-    return AssetGEXMetrics(
-        ticker=ticker_symbol,
-        spot_price=spot,
-        gex_total=gex_total,
-        call_wall_strike=call_wall_strike,
-        call_wall_gex=call_wall_gex,
-        put_wall_strike=put_wall_strike,
-        put_wall_gex=put_wall_gex,
-        detail_df=df_detail,
-    )
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_gex_all(
-    tickers: Tuple[str, ...], r: float, max_expirations: int, use_volume_weighting: bool
-) -> Dict[str, dict]:
-    # Retorna dicts simples: dataclasses definidas no script podem falhar ao serem
-    # serializadas pelo st.cache_data (PicklingError após rerun do script).
-    out: Dict[str, dict] = {}
-    for t in tickers:
-        try:
-            m = calculate_asset_gex(
-                t, r=r, max_expirations=max_expirations, use_volume_weighting=use_volume_weighting
-            )
-        except Exception:
-            m = AssetGEXMetrics(t, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, pd.DataFrame())
-        out[t] = dict(vars(m))
-    return out
-
-
-def build_gex_figure(metrics_map: Dict[str, AssetGEXMetrics], band_pct: float) -> go.Figure:
-    tickers = list(metrics_map.keys())
-    fig = make_subplots(
-        rows=2, cols=2,
-        subplot_titles=[f"GEX Profile & Key Levels — {t}" for t in tickers],
-        vertical_spacing=0.14, horizontal_spacing=0.07,
-    )
-    for i, ticker in enumerate(tickers):
-        row, col = i // 2 + 1, i % 2 + 1
-        m = metrics_map[ticker]
-        df = m.detail_df
-        if df.empty or m.spot_price <= 0:
-            continue
-
-        gex_by_strike = df.groupby("strike")["gex"].sum().sort_index()
-        lo, hi = m.spot_price * (1 - band_pct / 100), m.spot_price * (1 + band_pct / 100)
-        g = gex_by_strike[(gex_by_strike.index >= lo) & (gex_by_strike.index <= hi)]
-        if g.empty:
-            g = gex_by_strike
-
-        fig.add_trace(go.Bar(
-            x=g.index, y=g.values,
-            marker=dict(color=[UP if v >= 0 else DOWN for v in g.values]),
-            opacity=0.8, showlegend=False,
-            hovertemplate="Strike %{x:,.1f}<br>GEX %{y:,.0f}<extra></extra>",
-        ), row=row, col=col)
-
-        levels = [
-            (m.spot_price, "#ffffff", "dash", f"Spot {m.spot_price:,.2f}", "top"),
-        ]
-        if m.call_wall_strike > 0:
-            levels.append((m.call_wall_strike, "#22c55e", "dashdot", f"Call Wall {m.call_wall_strike:,.1f}", "top left"))
-        if m.put_wall_strike > 0:
-            levels.append((m.put_wall_strike, "#f87171", "dashdot", f"Put Wall {m.put_wall_strike:,.1f}", "top right"))
-        for x_val, colr, dash, text, pos in levels:
-            fig.add_vline(
-                x=x_val, line_color=colr, line_dash=dash, line_width=1.6,
-                annotation_text=text, annotation_position=pos,
-                annotation_font=dict(size=10, color=colr), row=row, col=col,
-            )
-        fig.update_xaxes(range=[lo, hi], title_text="Strike", row=row, col=col)
-        fig.update_yaxes(title_text="GEX ($ / 1% move)", tickformat=".2s", row=row, col=col)
-
-    fig.update_layout(
-        height=760, template="plotly_dark",
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(255,255,255,0.02)",
-        margin=dict(l=10, r=10, t=50, b=10), font=dict(size=11), bargap=0.05,
-    )
-    fig.update_annotations(font_size=12)
-    return fig
-
-
-def render_gex_tab() -> None:
-    st.subheader("GEX — Gamma Exposure, Call Wall e Put Wall")
-    c1, c2, c3, c4 = st.columns(4)
-    max_exp = c1.slider("Vencimentos à frente", 1, 8, 4)
-    r = c2.number_input("Taxa livre de risco (r)", min_value=0.0, max_value=0.20, value=0.045, step=0.005, format="%.3f")
-    band = c3.slider("Faixa de strikes (± % do spot)", 3, 30, 12)
-    use_vol = c4.checkbox("Ponderar também por volume", value=False)
-
-    if stretch(st.button, "Recalcular GEX"):
-        fetch_gex_all.clear()
-
-    with st.spinner("Baixando cadeias de opções (pode levar alguns segundos)..."):
-        raw_map = fetch_gex_all(tuple(GEX_TICKERS), float(r), int(max_exp), bool(use_vol))
-    metrics_map = {t: AssetGEXMetrics(**d) for t, d in raw_map.items()}
-
-    now = datetime.now(MARKET_TZ)
-    st.caption(f"Cálculo em cache por 5 min · consultado em {now.strftime('%d/%m/%Y %H:%M:%S (%Z)')}")
-
-    rows = []
-    for t, m in metrics_map.items():
-        if m.spot_price == 0.0 or m.detail_df.empty:
-            rows.append({"Ticker": t, "Spot": np.nan, "GEX Total ($M)": np.nan,
-                         "Regime": "SEM DADOS", "Call Wall": np.nan, "Put Wall": np.nan})
-            continue
-        rows.append({
-            "Ticker": t,
-            "Spot": m.spot_price,
-            "GEX Total ($M)": m.gex_total / 1e6,
-            "Regime": "GAMMA POSITIVO" if m.gex_total >= 0 else "GAMMA NEGATIVO",
-            "Call Wall": m.call_wall_strike,
-            "Put Wall": m.put_wall_strike,
-        })
-    summary = pd.DataFrame(rows)
-    stretch(
-        st.dataframe,
-        summary.style.format(
-            {"Spot": "{:,.2f}", "GEX Total ($M)": "{:+,.2f}", "Call Wall": "{:,.1f}", "Put Wall": "{:,.1f}"},
-            na_rep="-",
-        ),
-        hide_index=True,
-    )
-
-    if all(m.detail_df.empty for m in metrics_map.values()):
-        st.warning("Sem dados de opções disponíveis agora (mercado fechado ou Yahoo indisponível).")
-        return
-
-    stretch(st.plotly_chart, build_gex_figure(metrics_map, float(band)),
-            key="chart_gex", config={"displayModeBar": False})
-    st.caption(
-        "Convenção de market makers: calls = GEX positivo, puts = GEX negativo. "
-        "Walls agregam todos os vencimentos selecionados. Dados públicos do Yahoo Finance "
-        "(open interest é defasado em 1 dia; ^SPX/^NDX podem ter cadeias incompletas)."
-    )
-
-
-# ============================================================================
-# MAIN
-# ============================================================================
 def main() -> None:
-    st.title("VIÉS MACRO 15M + GEX")
+    st.title("VIÉS MACRO 15M")
 
     with st.sidebar:
-        st.header("Parâmetros (Viés Macro)")
+        st.header("Parâmetros")
         rsi_len = st.number_input("Período RSI", min_value=2, max_value=50, value=RSI_PERIOD)
         ma_len = st.number_input("Média Móvel no RSI (SMA)", min_value=2, max_value=50, value=RSI_MA_PERIOD)
         include_extended = st.checkbox("Incluir Pré / After-Market", value=False)
@@ -1323,32 +1015,14 @@ def main() -> None:
         rss_weights,
     )
 
-    tab_macro, tab_gex = st.tabs(["📊 Viés Macro 15M", "🧲 GEX · Call/Put Wall"])
+    if auto_refresh:
+        @st.fragment(run_every=30)
+        def auto_updating_view():
+            render_dashboard(*args)
 
-    with tab_macro:
-        try:
-            if auto_refresh:
-                @st.fragment(run_every=30)
-                def auto_updating_view():
-                    try:
-                        render_dashboard(*args)
-                    except Exception as exc:
-                        st.error("Erro na aba Viés Macro:")
-                        st.exception(exc)
-
-                auto_updating_view()
-            else:
-                render_dashboard(*args)
-        except Exception as exc:
-            st.error("Erro na aba Viés Macro:")
-            st.exception(exc)
-
-    with tab_gex:
-        try:
-            render_gex_tab()
-        except Exception as exc:
-            st.error("Erro na aba GEX:")
-            st.exception(exc)
+        auto_updating_view()
+    else:
+        render_dashboard(*args)
 
 
 if __name__ == "__main__":
