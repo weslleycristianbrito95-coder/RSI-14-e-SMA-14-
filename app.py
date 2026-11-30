@@ -1,5 +1,3 @@
-import html
-import time as _time
 from datetime import datetime, time
 from typing import Dict, List, Tuple
 
@@ -8,7 +6,6 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import pytz
-from scipy.stats import norm
 import streamlit as st
 import yfinance as yf
 
@@ -81,8 +78,6 @@ DEFAULT_RSS_WEIGHTS: Dict[str, float] = {
     "XLF": 1.25,
 }
 
-GEX_YF_DEFAULT_TICKERS = ["SPY", "QQQ", "NVDA", "AAPL", "MSFT", "AMZN", "TSLA", "AMD"]
-
 RSI_PERIOD = 14
 RSI_MA_PERIOD = 20
 EMA_30M_PERIOD = 8
@@ -115,7 +110,7 @@ def _style_map(styler, func, subset):
 
 
 # ----------------------------------------------------------------------------
-# Cálculos — Viés Macro & RSS
+# Cálculos
 # ----------------------------------------------------------------------------
 def calculate_rsi_wilder(series: pd.Series, period: int = 14) -> pd.Series:
     """RSI de Wilder. Mantém NaN no aquecimento; RSI=100 se não há perdas; 50 se não há movimento."""
@@ -220,7 +215,8 @@ def calculate_unweighted_rss(detail_df: pd.DataFrame) -> Tuple[float, str, str]:
 def build_rss_contribution_figure(
     detail_df: pd.DataFrame, value_col: str = "Contrib. Pond."
 ) -> go.Figure:
-    """Gráfico horizontal com TODOS os ativos do RSS_t, ordenados por contribuição."""
+    """Gráfico horizontal com TODOS os ativos do RSS_t, ordenados por contribuição.
+    `value_col`: "Contrib. Pond." (ponderado) ou "Contrib. s/ Pond." (sem ponderação)."""
     ordered = detail_df.sort_values(value_col, ascending=True)
     n_assets = len(ordered)
     axis_title = (
@@ -280,6 +276,7 @@ def build_rss_contribution_figure(
 def _is_ny_rth_open(now_ny: pd.Timestamp) -> bool:
     if now_ny.weekday() >= 5:
         return False
+    # CORREÇÃO: o pregão regular termina às 16:00 (última barra de 1m é 15:59).
     return RTH_OPEN_ET <= now_ny.time() < RTH_CLOSE_ET
 
 
@@ -315,6 +312,7 @@ def calculate_rth_anchored_vwap(
     if d.empty:
         return np.nan, np.nan
 
+    # CORREÇÃO: exclui a barra rotulada 16:00 (já é após o fechamento regular).
     rth_all = d[(d.index.time >= RTH_OPEN_ET) & (d.index.time < RTH_CLOSE_ET)]
     if rth_all.empty:
         return np.nan, np.nan
@@ -421,6 +419,9 @@ def fetch_and_process_data(
                 if len(pct_live.dropna()) >= 1:
                     daily_change_pct = float(pct_live.dropna().iloc[-1])
 
+                # CORREÇÃO: a data da barra diária é tratada como data de calendário,
+                # sem converter um índice naive de UTC para NY (o que deslocava a barra
+                # para o dia anterior e deixava o pregão parcial de hoje entrar no Z-Score).
                 df_z = df_d
                 if closed_only:
                     idx = df_d.index
@@ -502,221 +503,6 @@ def fetch_and_process_data(
 
 
 # ----------------------------------------------------------------------------
-# Net GEX 0DTE e Acumulado no Dia (Yahoo Finance)
-# ----------------------------------------------------------------------------
-def bs_gamma(spot: float, strike: float, t_years: float, r: float, sigma: float) -> float:
-    """Gamma de Black-Scholes por ação (mesmo valor para Call e Put)."""
-    if (
-        not np.isfinite(spot)
-        or not np.isfinite(strike)
-        or spot <= 0
-        or strike <= 0
-        or t_years <= 0
-        or not np.isfinite(sigma)
-        or sigma <= 0
-    ):
-        return 0.0
-    sqrt_t = np.sqrt(t_years)
-    d1 = (np.log(spot / strike) + (r + 0.5 * sigma**2) * t_years) / (sigma * sqrt_t)
-    val = float(norm.pdf(d1) / (spot * sigma * sqrt_t))
-    return val if np.isfinite(val) else 0.0
-
-
-def _spot_price_yf(tk: yf.Ticker, ticker_name: str) -> float:
-    """Obtém o preço spot atual via fast_info ou histórico recente do Yahoo Finance."""
-    try:
-        info = tk.fast_info
-        for key in ("lastPrice", "regularMarketPrice", "previousClose"):
-            val = info.get(key) if hasattr(info, "get") else getattr(info, key, None)
-            if val is not None and np.isfinite(float(val)) and float(val) > 0:
-                return float(val)
-    except Exception:
-        pass
-
-    hist = tk.history(period="5d", interval="1d", auto_adjust=False)
-    if not hist.empty and "Close" in hist.columns:
-        closes = hist["Close"].dropna()
-        if not closes.empty:
-            return float(closes.iloc[-1])
-    raise ValueError(f"Sem preço spot válido para {ticker_name}")
-
-
-def _realized_vol_yf(tk: yf.Ticker, window: int = 20) -> float:
-    """Fallback de volatilidade anualizada caso impliedVolatility venha zerada/nula."""
-    hist = tk.history(period="2mo", interval="1d", auto_adjust=False)
-    if hist.empty or "Close" not in hist.columns:
-        return 0.20
-    rets = np.log(hist["Close"].replace(0, np.nan).dropna()).diff().dropna().tail(window)
-    if len(rets) < 5:
-        return 0.20
-    vol = float(rets.std(ddof=1) * np.sqrt(252))
-    return vol if np.isfinite(vol) and vol > 0 else 0.20
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def fetch_intraday_net_gex_yf(
-    ticker: str,
-    risk_free_rate: float = 0.045,
-) -> Tuple[pd.DataFrame, float]:
-    """Busca a cadeia de opções no Yahoo Finance considerando estritamente o
-    vencimento de hoje (0DTE) quando existir, sem incluir vencimentos futuros.
-    """
-    tk = yf.Ticker(ticker)
-    spot = _spot_price_yf(tk, ticker)
-    fallback_vol = _realized_vol_yf(tk)
-
-    expirations = list(tk.options or [])
-    now_ny = datetime.now(TIMEZONE_NY)
-    today_str = now_ny.strftime("%Y-%m-%d")
-
-    empty_df = pd.DataFrame(columns=["Call_GEX", "Put_GEX", "Net_GEX", "Cum_Net_GEX"])
-    if not expirations or today_str not in expirations:
-        return empty_df, spot
-
-    exp_dt = TIMEZONE_NY.localize(datetime.strptime(f"{today_str} 16:00:00", "%Y-%m-%d %H:%M:%S"))
-    t_years = max((exp_dt - now_ny).total_seconds() / (365.0 * 24 * 3600), 1.0 / (365.0 * 24))
-
-    try:
-        chain = tk.option_chain(today_str)
-    except Exception:
-        return empty_df, spot
-
-    rows: List[Dict[str, object]] = []
-
-    for side, df_opt, sign in (("call", chain.calls, 1.0), ("put", chain.puts, -1.0)):
-        if df_opt is None or df_opt.empty:
-            continue
-
-        for _, row in df_opt.iterrows():
-            try:
-                strike = float(row.get("strike", np.nan))
-                oi_raw = row.get("openInterest", 0.0)
-                iv_raw = row.get("impliedVolatility", 0.0)
-                oi = float(oi_raw) if pd.notna(oi_raw) else 0.0
-                iv = float(iv_raw) if pd.notna(iv_raw) else 0.0
-            except (TypeError, ValueError):
-                continue
-
-            if not np.isfinite(strike) or not np.isfinite(oi) or oi <= 0:
-                continue
-
-            sigma = iv if (np.isfinite(iv) and iv > 0.005) else fallback_vol
-            gamma = bs_gamma(spot, strike, t_years, risk_free_rate, sigma)
-            gex_val = sign * gamma * oi * 100.0 * (spot**2) * 0.01
-            if not np.isfinite(gex_val):
-                continue
-
-            ts_ny = now_ny
-            last_trade = row.get("lastTradeDate")
-            if pd.notna(last_trade):
-                try:
-                    ts_pd = pd.Timestamp(last_trade)
-                    if pd.notna(ts_pd):
-                        if ts_pd.tzinfo is None:
-                            ts_pd = ts_pd.tz_localize("UTC")
-                        ts_ny = ts_pd.tz_convert(TIMEZONE_NY).to_pydatetime()
-                except Exception:
-                    ts_ny = now_ny
-
-            rows.append({
-                "timestamp": ts_ny,
-                "date_ny": ts_ny.strftime("%Y-%m-%d"),
-                "side": side,
-                "gex": gex_val,
-            })
-
-    if not rows:
-        return empty_df, spot
-
-    df_raw = pd.DataFrame(rows)
-    today_df = df_raw[df_raw["date_ny"] == today_str]
-    if today_df.empty:
-        return empty_df, spot
-
-    s = today_df.copy()
-    s["bucket"] = pd.to_datetime(s["timestamp"]).dt.floor("15min")
-
-    calls_bucket = s[s["side"] == "call"].groupby("bucket")["gex"].sum().sort_index()
-    puts_bucket = s[s["side"] == "put"].groupby("bucket")["gex"].sum().sort_index()
-
-    all_buckets = pd.DatetimeIndex(sorted(s["bucket"].unique()), name="timestamp")
-    out = pd.DataFrame(index=all_buckets)
-    out["Call_GEX"] = calls_bucket.reindex(all_buckets).fillna(0.0).to_numpy()
-    out["Put_GEX"] = puts_bucket.reindex(all_buckets).fillna(0.0).to_numpy()
-    out["Net_GEX"] = out["Call_GEX"] + out["Put_GEX"]
-    out["Cum_Net_GEX"] = out["Net_GEX"].cumsum()
-
-    return out, spot
-
-
-def build_net_gex_cumulative_figure(df_gex: pd.DataFrame, ticker: str, spot: float) -> go.Figure:
-    """Plota o Net GEX por intervalo (barras no eixo esquerdo) e o Net GEX acumulado
-    ao longo do dia em linha âmbar em degraus (eixo direito).
-    """
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
-
-    if df_gex.empty:
-        fig.update_layout(
-            title=f"{ticker} — Net GEX 0DTE e Acumulado no Dia (Sem vencimento 0DTE disponível hoje)",
-            height=340,
-            template="plotly_dark",
-        )
-        return fig
-
-    ordered_df = df_gex.sort_index()
-    x_labels = ordered_df.index.strftime("%H:%M")
-    net_vals = ordered_df["Net_GEX"].to_numpy()
-    cum_vals = ordered_df["Cum_Net_GEX"].to_numpy()
-    bar_colors = [UP if v >= 0 else DOWN for v in net_vals]
-
-    fig.add_trace(
-        go.Bar(
-            x=x_labels,
-            y=net_vals,
-            name="Net GEX",
-            marker=dict(color=bar_colors, opacity=0.75),
-            hovertemplate="<b>%{x}</b><br>Net GEX: %{y:,.0f}<extra></extra>",
-        ),
-        secondary_y=False,
-    )
-
-    fig.add_trace(
-        go.Scatter(
-            x=x_labels,
-            y=cum_vals,
-            name="Net GEX Acumulado",
-            mode="lines",
-            line=dict(color=AMBER, width=2.5, shape="hv"),
-            hovertemplate="<b>%{x}</b><br>Net GEX Acumulado: %{y:,.0f}<extra></extra>",
-        ),
-        secondary_y=True,
-    )
-
-    fig.add_hline(y=0, line_width=1, line_dash="dash", line_color="rgba(255,255,255,0.22)", secondary_y=False)
-    fig.add_hline(y=0, line_width=1, line_dash="dot", line_color="rgba(245,158,11,0.35)", secondary_y=True)
-
-    fig.update_layout(
-        title=f"{ticker} — Net GEX 0DTE e Acumulado no Dia (Spot: {spot:,.2f})",
-        height=380,
-        template="plotly_dark",
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(255,255,255,0.02)",
-        margin=dict(l=15, r=15, t=45, b=15),
-        hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-    )
-    fig.update_yaxes(title_text="Net GEX", secondary_y=False, gridcolor="rgba(255,255,255,0.06)")
-    fig.update_yaxes(
-        title_text="Net GEX Acumulado",
-        secondary_y=True,
-        showgrid=False,
-        title_font=dict(color=AMBER),
-        tickfont=dict(color=AMBER),
-    )
-    return fig
-
-
-# ----------------------------------------------------------------------------
 # Painel de resumo (termômetro + RSS + cards de amplitude)
 # ----------------------------------------------------------------------------
 SUMMARY_CSS = """
@@ -792,3 +578,452 @@ def render_summary_panel(
     acima_15m: int, total_15m: int,
     ema30_up: int, ema30_down: int,
     vwap_up: int, vwap_down: int,
+    z_pos: int, z_neg: int,
+    rss_value: float, rss_regime: str, rss_color: str,
+    rss_eq_value: float, rss_eq_regime: str, rss_eq_color: str,
+) -> None:
+    st.markdown(SUMMARY_CSS, unsafe_allow_html=True)
+
+    pcts = []
+    if total_15m:
+        pcts.append(acima_15m / total_15m * 100.0)
+    if ema30_up + ema30_down:
+        pcts.append(ema30_up / (ema30_up + ema30_down) * 100.0)
+    if vwap_up + vwap_down:
+        pcts.append(vwap_up / (vwap_up + vwap_down) * 100.0)
+    if z_pos + z_neg:
+        pcts.append(z_pos / (z_pos + z_neg) * 100.0)
+
+    score = float(np.mean(pcts)) if pcts else 50.0
+    verdict, vcolor = _verdict(score)
+    now = datetime.now(TIMEZONE_BRT).strftime("%H:%M:%S")
+    rss_txt = f"{rss_value:+.2f}" if np.isfinite(rss_value) else "–"
+    rss_eq_txt = f"{rss_eq_value:+.2f}" if np.isfinite(rss_eq_value) else "–"
+
+    hero = (
+        '<div class="vm-hero"><div class="vm-hero-top">'
+        '<div><div class="vm-kicker">Viés agregado do mercado</div>'
+        f'<div class="vm-verdict" style="color:{vcolor}">{verdict}</div></div>'
+        f'<div style="text-align:center"><div class="vm-kicker">RSS ponderado</div>'
+        f'<div class="vm-score" style="color:{rss_color}">{rss_txt}'
+        f'<small style="display:block;font-size:.72rem;letter-spacing:.05em">{rss_regime}</small></div></div>'
+        f'<div style="text-align:center"><div class="vm-kicker">RSS sem ponderação</div>'
+        f'<div class="vm-score" style="color:{rss_eq_color}">{rss_eq_txt}'
+        f'<small style="display:block;font-size:.72rem;letter-spacing:.05em">{rss_eq_regime}</small></div></div>'
+        f'<div style="text-align:right"><div class="vm-kicker">Placar · atualizado {now} BRT</div>'
+        f'<div class="vm-score" style="color:{vcolor}">{score:.0f}<small> / 100</small></div></div></div>'
+        f'<div class="vm-gauge"><div class="vm-marker" style="left:{score:.1f}%"></div></div>'
+        '<div class="vm-scale"><span>Risk-off</span><span>Neutro</span><span>Risk-on</span></div></div>'
+    )
+    st.markdown(hero, unsafe_allow_html=True)
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.markdown(
+        _breadth_card("RSI vs Média · 15m", "RSI acima da sua média", acima_15m, total_15m - acima_15m),
+        unsafe_allow_html=True,
+    )
+    c2.markdown(
+        _breadth_card("Preço vs EMA 8 · 30m", "Fechamento acima da EMA", ema30_up, ema30_down),
+        unsafe_allow_html=True,
+    )
+    c3.markdown(
+        _breadth_card("Preço vs VWAP RTH · 1m", "Ancorada 09:30 ET (ETFs/ações)", vwap_up, vwap_down),
+        unsafe_allow_html=True,
+    )
+    c4.markdown(
+        _breadth_card("Z-Score retorno · 20d", "Ativos com z > 0 vs z < 0", z_pos, z_neg, "Positivos", "Negativos"),
+        unsafe_allow_html=True,
+    )
+
+
+# ----------------------------------------------------------------------------
+# Gráficos
+# ----------------------------------------------------------------------------
+def fmt_price(ticker: str, price: float) -> str:
+    if pd.isna(price):
+        return "-"
+    if ticker.endswith("=X") or ticker == "DX-Y.NYB":
+        return f"{price:.{3 if 'JPY' in ticker else 4}f}"
+    if ticker.startswith("^"):
+        return f"{price:,.2f}"
+    return f"${price:.4f}" if price < 1 else f"${price:,.2f}"
+
+
+def chart_title(ticker: str, df: pd.DataFrame) -> str:
+    last = df.iloc[-1]
+    above = bool(last["Acima_Media"])
+    color = UP if above else DOWN
+    status = "▲ ACIMA" if above else "▼ ABAIXO"
+    z_amp = last["Z_Score_Amp_20d"]
+    z_txt = f"{z_amp:+.1f}" if pd.notna(z_amp) else "–"
+    return (
+        f"<b>{label(ticker)}</b>  <span style=\"color:{color}\">{status}</span>"
+        f" · RSI {last['RSI']:.0f} · ZAmp {z_txt}"
+    )
+
+
+def tick_config(x_labels: np.ndarray, n_ticks: int = 5):
+    idx = np.unique(np.linspace(0, len(x_labels) - 1, n_ticks).round().astype(int))
+    vals, texts, prev_day = [], [], None
+    for i in idx:
+        day, hm = x_labels[i].split(" ")
+        texts.append(f"{day}<br>{hm}" if day != prev_day else hm)
+        vals.append(x_labels[i])
+        prev_day = day
+    return vals, texts
+
+
+def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure:
+    n = len(tickers)
+    nrows = int(np.ceil(n / ncols))
+    v_spacing = 0.12 if nrows == 1 else min(0.08, 0.7 / (nrows - 1))
+    fig = make_subplots(
+        rows=nrows, cols=ncols,
+        subplot_titles=[chart_title(t, data_map[t]) for t in tickers],
+        vertical_spacing=v_spacing, horizontal_spacing=0.05,
+    )
+
+    for idx, ticker in enumerate(tickers):
+        row, col = idx // ncols + 1, idx % ncols + 1
+        d = data_map[ticker].tail(candles)
+        x = np.array(d.index.strftime("%d/%m %H:%M"))
+        rsi, ma = d["RSI"].to_numpy(), d["RSI_MA"].to_numpy()
+        above = rsi > ma
+        color = UP if above[-1] else DOWN
+
+        fig.add_hrect(y0=70, y1=100, fillcolor="rgba(239,68,68,0.07)", line_width=0, layer="below", row=row, col=col)
+        fig.add_hrect(y0=0, y1=30, fillcolor="rgba(16,185,129,0.07)", line_width=0, layer="below", row=row, col=col)
+        for lvl, dash in ((70, "dash"), (30, "dash"), (50, "dot")):
+            fig.add_hline(y=lvl, line_dash=dash, line_width=1, line_color="rgba(255,255,255,0.18)", row=row, col=col)
+
+        fig.add_trace(go.Scatter(
+            x=x, y=ma, mode="lines", name="SMA",
+            line=dict(color=AMBER, width=1.4, dash="dot"),
+            hovertemplate="SMA %{y:.1f}<extra></extra>"), row=row, col=col)
+        fig.add_trace(go.Scatter(
+            x=x, y=np.where(above, rsi, ma), mode="lines", line=dict(width=0),
+            fill="tonexty", fillcolor="rgba(16,185,129,0.28)", hoverinfo="skip"), row=row, col=col)
+        fig.add_trace(go.Scatter(
+            x=x, y=ma, mode="lines", line=dict(width=0), hoverinfo="skip"), row=row, col=col)
+        fig.add_trace(go.Scatter(
+            x=x, y=np.where(above, ma, rsi), mode="lines", line=dict(width=0),
+            fill="tonexty", fillcolor="rgba(239,68,68,0.28)", hoverinfo="skip"), row=row, col=col)
+
+        for state, seg_color in ((True, UP), (False, DOWN)):
+            seg = above[1:] == state
+            k = int(seg.sum())
+            if k == 0:
+                continue
+            xs = np.empty(3 * k, dtype=object)
+            ys = np.full(3 * k, np.nan)
+            xs[0::3], xs[1::3], xs[2::3] = x[:-1][seg], x[1:][seg], x[1:][seg]
+            ys[0::3], ys[1::3] = rsi[:-1][seg], rsi[1:][seg]
+            fig.add_trace(go.Scatter(
+                x=xs, y=ys, mode="lines", connectgaps=False,
+                line=dict(color=seg_color, width=2), hoverinfo="skip"), row=row, col=col)
+
+        fig.add_trace(go.Scatter(
+            x=x, y=rsi, mode="markers", name="RSI",
+            marker=dict(size=1, opacity=0),
+            hovertemplate="RSI %{y:.1f}<extra></extra>"), row=row, col=col)
+
+        fig.add_trace(go.Scatter(
+            x=[x[-1]], y=[rsi[-1]], mode="markers", hoverinfo="skip",
+            marker=dict(size=8, color=color, line=dict(color="#fff", width=1.2))), row=row, col=col)
+
+        vals, texts = tick_config(x)
+        fig.update_xaxes(
+            type="category", categoryorder="array", categoryarray=list(x),
+            tickmode="array", tickvals=vals, ticktext=texts,
+            tickfont=dict(size=10), showgrid=False, row=row, col=col)
+        fig.update_yaxes(
+            range=[0, 100], tickvals=[30, 50, 70], tickfont=dict(size=10),
+            gridcolor="rgba(255,255,255,0.05)", zeroline=False, row=row, col=col)
+
+    fig.update_layout(
+        height=275 * nrows,
+        template="plotly_dark",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(255,255,255,0.02)",
+        margin=dict(l=10, r=10, t=45, b=10),
+        hovermode="x unified",
+        showlegend=False,
+        font=dict(size=11),
+    )
+    fig.update_annotations(font_size=12)
+    return fig
+
+
+# ----------------------------------------------------------------------------
+# Dashboard
+# ----------------------------------------------------------------------------
+def render_dashboard(
+    rsi_len: int,
+    ma_len: int,
+    include_extended: bool,
+    closed_only: bool,
+    candles_chart: int,
+    ncols: int,
+    rss_weights: Dict[str, float],
+) -> None:
+    try:
+        with st.spinner("Atualizando cotações..."):
+            data_map = fetch_and_process_data(
+                tuple(TICKERS), int(rsi_len), int(ma_len), include_extended, closed_only
+            )
+    except RuntimeError:
+        st.error("Não foi possível obter dados do Yahoo Finance no momento. Tente novamente em instantes.")
+        return
+
+    rows = []
+    rss_inputs = []
+    acima_count = 0
+    ema30m_above_count = 0
+    ema30m_below_count = 0
+    vwap_above_count = 0
+    vwap_below_count = 0
+    z_pos, z_neg = 0, 0
+    rsi_col, ma_col = f"RSI ({rsi_len})", f"Média RSI ({ma_len})"
+
+    for ticker in TICKERS:
+        df = data_map.get(ticker)
+        if df is None:
+            continue
+        last, prev = df.iloc[-1], df.iloc[-2]
+        is_above, was_above = bool(last["Acima_Media"]), bool(prev["Acima_Media"])
+        acima_count += is_above
+
+        above_30m = last["Above_EMA8_30m"]
+        if pd.notna(above_30m):
+            if bool(above_30m):
+                ema30m_above_count += 1
+                ema30m_status = "ACIMA"
+            else:
+                ema30m_below_count += 1
+                ema30m_status = "ABAIXO"
+        else:
+            ema30m_status = "-"
+
+        vwap_val = float(last["VWAP_RTH"]) if pd.notna(last["VWAP_RTH"]) else np.nan
+        above_vwap = last["Above_VWAP_RTH"]
+        if pd.notna(above_vwap):
+            if bool(above_vwap):
+                vwap_above_count += 1
+                vwap_status = "ACIMA"
+            else:
+                vwap_below_count += 1
+                vwap_status = "ABAIXO"
+        else:
+            vwap_status = "-"
+
+        daily_chg = float(last["Daily_Change_Pct"]) if pd.notna(last["Daily_Change_Pct"]) else np.nan
+
+        z_val = float(last["Z_Score_20d"]) if pd.notna(last["Z_Score_20d"]) else np.nan
+        z_raw_val = float(last["Z_Raw_20d"]) if pd.notna(last["Z_Raw_20d"]) else np.nan
+        if pd.notna(z_val):
+            z_pos += z_val > 0
+            z_neg += z_val < 0
+        if pd.notna(z_raw_val):
+            s_i = -1.0 if ticker in INVERTED_TICKERS else 1.0
+            w_i = float(rss_weights.get(ticker, 1.0))
+            rss_inputs.append((label(ticker), z_raw_val, s_i, w_i))
+        z_amp = float(last["Z_Score_Amp_20d"]) if pd.notna(last["Z_Score_Amp_20d"]) else np.nan
+
+        if is_above and not was_above:
+            evento = "CRUZOU PARA CIMA"
+        elif not is_above and was_above:
+            evento = "CRUZOU PARA BAIXO"
+        else:
+            evento = "Mantendo tendência"
+
+        rows.append({
+            "Grupo": GROUP_OF[ticker],
+            "Ativo": label(ticker),
+            "Último Candle (BRT)": df.index[-1].strftime("%d/%m %H:%M"),
+            "Preço": fmt_price(ticker, float(last["Close"])),
+            "VWAP RTH (1m)": fmt_price(ticker, vwap_val),
+            "Status VWAP": vwap_status,
+            "Var. Dia (%)": daily_chg,
+            rsi_col: float(last["RSI"]),
+            ma_col: float(last["RSI_MA"]),
+            "Spread (RSI - MA)": float(last["Spread"]),
+            "EMA 8 (30m)": ema30m_status,
+            "Z-Score (20d)": z_val,
+            "Z-Score Amp (20d)": z_amp,
+            "Status 15m": "ACIMA DA MÉDIA" if is_above else "ABAIXO DA MÉDIA",
+            "Sinal Último Candle": evento,
+        })
+
+    summary_df = pd.DataFrame(rows)
+    total = len(summary_df)
+    rss_val, rss_regime, rss_color, rss_detail_df = calculate_risk_sentiment_score(rss_inputs)
+    rss_eq_val, rss_eq_regime, rss_eq_color = calculate_unweighted_rss(rss_detail_df)
+
+    render_summary_panel(
+        int(acima_count), int(total),
+        int(ema30m_above_count), int(ema30m_below_count),
+        int(vwap_above_count), int(vwap_below_count),
+        int(z_pos), int(z_neg),
+        rss_val, rss_regime, rss_color,
+        rss_eq_val, rss_eq_regime, rss_eq_color,
+    )
+
+    if not rss_detail_df.empty:
+        with st.expander("Detalhe e Contribuição do Risk Sentiment Score (RSS_t)"):
+            col_chart, col_tbl = st.columns([1.15, 1.0])
+            with col_chart:
+                chart_mode = st.radio(
+                    "Visualização do gráfico",
+                    options=["Ponderado", "Sem ponderação"],
+                    horizontal=True,
+                    key="rss_chart_mode",
+                )
+                chart_col = "Contrib. Pond." if chart_mode == "Ponderado" else "Contrib. s/ Pond."
+                stretch(
+                    st.plotly_chart,
+                    build_rss_contribution_figure(rss_detail_df, chart_col),
+                    key="chart_rss_contrib",
+                    config={"displayModeBar": False},
+                )
+            with col_tbl:
+                stretch(
+                    st.dataframe,
+                    rss_detail_df.style.format({
+                        "w_i": "{:.2f}",
+                        "Z_raw": "{:+.2f}",
+                        "s_i * Z_i": "{:+.2f}",
+                        "Contrib. Pond.": "{:+.4f}",
+                        "Contrib. s/ Pond.": "{:+.4f}",
+                    }),
+                    hide_index=True,
+                )
+
+    missing = [label(t) for t in TICKERS if t not in data_map]
+    if missing:
+        st.caption(f"Sem dados suficientes agora: {', '.join(missing)}")
+
+    def hl_status(v):
+        if v in ("ACIMA DA MÉDIA", "ACIMA"):
+            return f"background-color: rgba(16,185,129,0.25); color: {UP}; font-weight: bold;"
+        if v in ("ABAIXO DA MÉDIA", "ABAIXO"):
+            return f"background-color: rgba(239,68,68,0.25); color: {DOWN}; font-weight: bold;"
+        return ""
+
+    def hl_daily(v):
+        if pd.isna(v):
+            return ""
+        if v > 0:
+            return f"color: {UP}; font-weight: bold;"
+        if v < 0:
+            return f"color: {DOWN}; font-weight: bold;"
+        return ""
+
+    def hl_event(v):
+        if "CIMA" in v:
+            return f"color: {UP}; font-weight: bold;"
+        if "BAIXO" in v:
+            return f"color: {DOWN}; font-weight: bold;"
+        return "color: #888888;"
+
+    def hl_z(v):
+        if pd.isna(v):
+            return ""
+        if v > 1.5:
+            return f"background-color: rgba(16,185,129,0.2); color: {UP}; font-weight: bold;"
+        if v < -1.5:
+            return f"background-color: rgba(239,68,68,0.2); color: {DOWN}; font-weight: bold;"
+        return ""
+
+    styled = _style_map(summary_df.style, hl_status, ["Status 15m", "EMA 8 (30m)", "Status VWAP"])
+    styled = _style_map(styled, hl_daily, ["Var. Dia (%)"])
+    styled = _style_map(styled, hl_event, ["Sinal Último Candle"])
+    styled = _style_map(styled, hl_z, ["Z-Score (20d)", "Z-Score Amp (20d)"])
+    styled = styled.format({
+        "Var. Dia (%)": "{:+.2f}%",
+        rsi_col: "{:.2f}",
+        ma_col: "{:.2f}",
+        "Spread (RSI - MA)": "{:+.2f}",
+        "Z-Score (20d)": "{:+.2f}",
+        "Z-Score Amp (20d)": "{:+.2f}",
+    }, na_rep="-")
+
+    stretch(st.dataframe, styled, hide_index=True)
+    st.caption(
+        "VWAP RTH (1m) ancorada em 09:30 ET calculada apenas para ETFs e Ações com volume positivo "
+        "(Forex, índices e ativos sem volume confiável exibem '-'). "
+        "VIX, DXY, IEF e SHY usam leitura invertida nos indicadores de viés e no RSS_t. "
+        "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores"
+        + (" (apenas pregões completos)." if closed_only else " (inclui o dia em andamento).")
+    )
+
+    st.subheader(f"RSI({rsi_len}) vs. Média ({ma_len}) — Gráfico de 15 Minutos")
+    tabs = st.tabs(list(TICKER_GROUPS))
+    for tab, (group, tks) in zip(tabs, TICKER_GROUPS.items()):
+        with tab:
+            active = [t for t in tks if t in data_map]
+            if not active:
+                st.info("Sem dados para este grupo no momento.")
+                continue
+            fig = build_group_figure(active, data_map, candles_chart, ncols)
+            stretch(st.plotly_chart, fig, key=f"chart_{group}", config={"displayModeBar": False})
+
+
+def main() -> None:
+    st.title("VIÉS MACRO 15M")
+
+    with st.sidebar:
+        st.header("Parâmetros")
+        rsi_len = st.number_input("Período RSI", min_value=2, max_value=50, value=RSI_PERIOD)
+        ma_len = st.number_input("Média Móvel no RSI (SMA)", min_value=2, max_value=50, value=RSI_MA_PERIOD)
+        include_extended = st.checkbox("Incluir Pré / After-Market", value=False)
+        closed_only = st.checkbox("Somente candles fechados (sem repaint)", value=True)
+        auto_refresh = st.checkbox("Auto-atualizar (30s)", value=True)
+        candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=78)
+        ncols = st.slider("Colunas de gráficos", min_value=2, max_value=4, value=3)
+
+        st.header("Pesos RSS_t (w_i)")
+        weight_mode = st.radio(
+            "Esquema de pesos",
+            options=["Ponderado (padrão)", "Pesos iguais (1.0)", "Ajuste manual"],
+            index=0,
+        )
+
+        rss_weights: Dict[str, float] = {t: 1.0 for t in TICKERS}
+        if weight_mode == "Ponderado (padrão)":
+            rss_weights.update(DEFAULT_RSS_WEIGHTS)
+        elif weight_mode == "Ajuste manual":
+            rss_weights.update(DEFAULT_RSS_WEIGHTS)
+            for key_t in ["^GSPC", "^NDX", "^VIX", "DX-Y.NYB", "HYG", "XLF"]:
+                rss_weights[key_t] = st.number_input(
+                    f"Peso {label(key_t)}",
+                    min_value=0.0,
+                    max_value=5.0,
+                    step=0.25,
+                    value=float(rss_weights[key_t]),
+                )
+
+        if stretch(st.button, "Atualizar Agora"):
+            st.cache_data.clear()
+
+    args = (
+        int(rsi_len),
+        int(ma_len),
+        include_extended,
+        closed_only,
+        candles_chart,
+        ncols,
+        rss_weights,
+    )
+
+    if auto_refresh:
+        @st.fragment(run_every=30)
+        def auto_updating_view():
+            render_dashboard(*args)
+
+        auto_updating_view()
+    else:
+        render_dashboard(*args)
+
+
+if __name__ == "__main__":
+    main()
