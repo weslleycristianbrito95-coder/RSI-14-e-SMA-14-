@@ -798,6 +798,7 @@ def compute_gex_0dte(ativo: str, payload: dict, today: str) -> Dict[str, object]
 
     call_gex = put_gex = 0.0
     contratos = 0
+    per_strike: Dict[float, List[float]] = {}  # strike -> [call_gex, put_gex]
     for op in data["options"]:
         sym = op.get("option", "")
         if len(sym) < 16:
@@ -805,6 +806,10 @@ def compute_gex_0dte(ativo: str, payload: dict, today: str) -> Dict[str, object]
         # Formato OCC: ROOT + YYMMDD + C/P + strike*1000 (8 dígitos)
         root, exp, tipo = sym[:-15], sym[-15:-9], sym[-9]
         if root not in roots or exp != today:
+            continue
+        try:
+            strike = int(sym[-8:]) / 1000.0
+        except ValueError:
             continue
 
         gamma = float(op.get("gamma") or 0)
@@ -814,18 +819,36 @@ def compute_gex_0dte(ativo: str, payload: dict, today: str) -> Dict[str, object]
             continue
 
         gex = gamma * oi * vol * GEX_CONTRACT_MULTIPLIER * spot**2 * 0.01
+        bucket = per_strike.setdefault(strike, [0.0, 0.0])
         if tipo == "C":
             call_gex += gex
+            bucket[0] += gex
         elif tipo == "P":
             put_gex -= gex
+            bucket[1] -= gex
         else:
             continue
         contratos += 1
 
+    # Perfil por strike: Net = Call + Put; acumulado = soma corrida do menor para o maior strike
+    profile = pd.DataFrame(
+        [(k, v[0], v[1]) for k, v in sorted(per_strike.items())],
+        columns=["Strike", "Call_GEX", "Put_GEX"],
+    )
+    call_wall = put_wall = None
+    if not profile.empty:
+        profile["Net_GEX"] = profile["Call_GEX"] + profile["Put_GEX"]
+        profile["Cum_GEX"] = profile["Net_GEX"].cumsum()
+        if profile["Call_GEX"].max() > 0:
+            call_wall = float(profile.loc[profile["Call_GEX"].idxmax(), "Strike"])
+        if profile["Put_GEX"].min() < 0:
+            put_wall = float(profile.loc[profile["Put_GEX"].idxmin(), "Strike"])
+
     return {
         "Ativo": ativo, "Spot": spot,
         "Call_GEX": call_gex, "Put_GEX": put_gex, "Net_GEX": call_gex + put_gex,
-        "Contratos": contratos, "Data_NY": today,
+        "Call_Wall": call_wall, "Put_Wall": put_wall,
+        "Contratos": contratos, "Data_NY": today, "Perfil": profile,
     }
 
 
@@ -871,6 +894,12 @@ def _fmt_gex(v: float) -> str:
     return f"{sign}${a:,.0f}"
 
 
+def _fmt_strike(v: Optional[float]) -> str:
+    if v is None or not np.isfinite(v):
+        return "–"
+    return f"{v:,.2f}".rstrip("0").rstrip(".")
+
+
 def _gex_card(ativo: str, row: Optional[Dict[str, object]], err: Optional[str]) -> str:
     head = f'<div class="vm-card"><div class="vm-card-title">{ativo} · 0DTE</div>'
     if row is None:
@@ -903,8 +932,62 @@ def _gex_card(ativo: str, row: Optional[Dict[str, object]], err: Optional[str]) 
         f'<div class="vm-bar"><div style="width:{pct_call:.1f}%;background:{UP}"></div>'
         f'<div style="width:{100 - pct_call:.1f}%;background:{DOWN}"></div></div>'
         f'<div class="vm-legend"><span style="color:{UP}">▲ Call {_fmt_gex(call)}</span>'
-        f'<span style="color:{DOWN}">▼ Put {_fmt_gex(put)}</span></div></div>'
+        f'<span style="color:{DOWN}">▼ Put {_fmt_gex(put)}</span></div>'
+        f'<div class="vm-legend" style="margin-top:6px;opacity:1">'
+        f'<span style="color:{UP}">Call Wall {_fmt_strike(row.get("Call_Wall"))}</span>'
+        f'<span style="color:{DOWN}">Put Wall {_fmt_strike(row.get("Put_Wall"))}</span></div></div>'
     )
+
+
+def build_gex_profile_figure(ativo: str, row: Dict[str, object], window_pct: float) -> go.Figure:
+    """GEX por strike (Call/Put), GEX acumulado e marcações de Spot, Call Wall e Put Wall."""
+    prof: pd.DataFrame = row["Perfil"]
+    spot = float(row["Spot"])
+    call_wall, put_wall = row.get("Call_Wall"), row.get("Put_Wall")
+
+    lo, hi = spot * (1 - window_pct / 100.0), spot * (1 + window_pct / 100.0)
+    for wall in (call_wall, put_wall):
+        if wall is not None:
+            lo, hi = min(lo, wall), max(hi, wall)
+    pad = (hi - lo) * 0.02
+    lo, hi = lo - pad, hi + pad
+    view = prof[(prof["Strike"] >= lo) & (prof["Strike"] <= hi)]
+
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    fig.add_trace(go.Bar(
+        x=view["Strike"], y=view["Call_GEX"], name="Call GEX", marker_color=UP, opacity=0.85,
+        hovertemplate="Strike %{x:,.2f}<br>Call GEX %{y:,.0f}<extra></extra>"), secondary_y=False)
+    fig.add_trace(go.Bar(
+        x=view["Strike"], y=view["Put_GEX"], name="Put GEX", marker_color=DOWN, opacity=0.85,
+        hovertemplate="Strike %{x:,.2f}<br>Put GEX %{y:,.0f}<extra></extra>"), secondary_y=False)
+    fig.add_trace(go.Scatter(
+        x=view["Strike"], y=view["Cum_GEX"], name="GEX acumulado", mode="lines",
+        line=dict(color=AMBER, width=2.2, shape="hv"),
+        hovertemplate="Strike %{x:,.2f}<br>GEX acumulado %{y:,.0f}<extra></extra>"), secondary_y=True)
+
+    fig.add_vline(x=spot, line_dash="dash", line_width=1.2, line_color="rgba(255,255,255,0.7)",
+                  annotation_text=f"Spot {_fmt_strike(spot)}", annotation_position="top")
+    if call_wall is not None:
+        fig.add_vline(x=call_wall, line_dash="dot", line_width=1.5, line_color=UP,
+                      annotation_text=f"Call Wall {_fmt_strike(call_wall)}", annotation_position="top right",
+                      annotation_font_color=UP)
+    if put_wall is not None:
+        fig.add_vline(x=put_wall, line_dash="dot", line_width=1.5, line_color=DOWN,
+                      annotation_text=f"Put Wall {_fmt_strike(put_wall)}", annotation_position="top left",
+                      annotation_font_color=DOWN)
+
+    fig.update_layout(
+        height=400, template="plotly_dark", barmode="relative",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(255,255,255,0.02)",
+        margin=dict(l=10, r=10, t=40, b=10), hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        font=dict(size=11), title=dict(text=f"{ativo} · GEX 0DTE por strike", font=dict(size=13)),
+    )
+    fig.update_xaxes(range=[lo, hi], title_text="Strike", showgrid=False)
+    fig.update_yaxes(title_text="GEX por strike ($)", tickformat=".2s", gridcolor="rgba(255,255,255,0.06)",
+                     secondary_y=False)
+    fig.update_yaxes(title_text="GEX acumulado ($)", tickformat=".2s", showgrid=False, secondary_y=True)
+    return fig
 
 
 def render_gex_panel() -> None:
@@ -920,10 +1003,24 @@ def render_gex_panel() -> None:
     for col, ativo in zip(cols, GEX_ASSETS):
         col.markdown(_gex_card(ativo, by_asset.get(ativo), errors.get(ativo)), unsafe_allow_html=True)
 
+    available = [a for a in GEX_ASSETS if a in by_asset and not by_asset[a]["Perfil"].empty]
+    if available:
+        c_sel, c_win = st.columns([2, 1])
+        with c_sel:
+            sel = st.radio("Ativo do gráfico", available, horizontal=True, key="gex_chart_asset")
+        with c_win:
+            win = st.slider("Janela de strikes (± % do spot)", 1, 10, 3, key="gex_chart_window")
+        stretch(
+            st.plotly_chart,
+            build_gex_profile_figure(sel, by_asset[sel], float(win)),
+            key="chart_gex_profile",
+            config={"displayModeBar": False},
+        )
+
     if rows:
         with st.expander("Detalhe do GEX 0DTE"):
             df_gex = pd.DataFrame(rows)[
-                ["Ativo", "Spot", "Call_GEX", "Put_GEX", "Net_GEX", "Contratos", "Data_NY"]
+                ["Ativo", "Spot", "Call_GEX", "Put_GEX", "Net_GEX", "Call_Wall", "Put_Wall", "Contratos", "Data_NY"]
             ]
             stretch(
                 st.dataframe,
@@ -932,13 +1029,17 @@ def render_gex_panel() -> None:
                     "Call_GEX": "{:,.0f}",
                     "Put_GEX": "{:,.0f}",
                     "Net_GEX": "{:,.0f}",
-                }),
+                    "Call_Wall": "{:,.2f}",
+                    "Put_Wall": "{:,.2f}",
+                }, na_rep="-"),
                 hide_index=True,
             )
 
     st.caption(
         "Fonte: cotações atrasadas da Cboe, apenas opções que vencem hoje (data de Nova York). "
         "GEX = gamma × OI × volume × 100 × spot² × 0,01; calls positivas e puts negativas. "
+        "Call Wall = strike com maior Call GEX; Put Wall = strike com maior |Put GEX|. "
+        "GEX acumulado = soma corrida do Net GEX do menor para o maior strike (o último ponto é o Net GEX total). "
         "Convenção usual de leitura (assume dealers comprados em calls e vendidos em puts, uma hipótese "
         "de posicionamento e não um dado observado): Net > 0 tende a amortecer movimentos, Net < 0 a amplificá-los."
     )
