@@ -53,7 +53,7 @@ VWAP_ELIGIBLE_TICKERS = {
     "AAPL", "NVDA", "MSFT", "AMZN", "MU", "AMD", "TSLA",
 }
 
-# Ativos lidos de forma invertida (queda do ativo = viés de alta para risco -> s_i = -1)
+# Ativos lidos de forma invertida (queda do ativo = viés de alta para risco)
 INVERTED_TICKERS = {"^VIX", "DX-Y.NYB", "IEF", "SHY"}
 LABELS = {
     "^GSPC": "US500",
@@ -66,22 +66,22 @@ LABELS = {
     "SHY": "SHY (inv)",
 }
 
-# Pesos w_i para o Risk Sentiment Score (RSS_t); demais ativos recebem peso 1.0
-RSS_WEIGHTS: Dict[str, float] = {
-    "^GSPC": 1.5,
-    "^NDX": 1.5,
+# Pesos padrão w_i para o Risk Sentiment Score (RSS_t); demais ativos recebem 1.0
+DEFAULT_RSS_WEIGHTS: Dict[str, float] = {
+    "^GSPC": 1.50,
+    "^NDX": 1.50,
+    "^VIX": 1.50,
+    "DX-Y.NYB": 1.25,
     "SPY": 1.25,
     "QQQ": 1.25,
     "HYG": 1.25,
     "XLF": 1.25,
-    "^VIX": 1.5,
-    "DX-Y.NYB": 1.25,
 }
 
 RSI_PERIOD = 14
 RSI_MA_PERIOD = 20
 SMA_5M_PERIOD = 20
-Z_WINDOW = 19  # 19 retornos diários anteriores como base de comparação
+Z_WINDOW = 20
 RTH_OPEN_ET = time(9, 30)
 RTH_CLOSE_ET = time(16, 0)
 
@@ -135,8 +135,6 @@ def zscore_last(series: pd.Series, window: int = Z_WINDOW) -> float:
     if len(s) < window + 1:
         return np.nan
     base = s.iloc[-(window + 1):-1]
-    if len(base) != window:
-        return np.nan
     sd = base.std(ddof=1)
     if not np.isfinite(sd) or sd <= 0:
         return np.nan
@@ -153,21 +151,24 @@ def log_range_return(high: pd.Series, low: pd.Series) -> pd.Series:
 def calculate_risk_sentiment_score(
     contributions: List[Tuple[str, float, float, float]],
 ) -> Tuple[float, str, str, pd.DataFrame]:
-    """Calcula RSS_t = sum(w_i * (s_i * Z_{i,t})) / sum(w_i).
-    Cada tupla em `contributions` é (ativo, z_bruto, s_i, w_i).
+    """Calcula RSS_t = sum(w_i * s_i * z_i) / sum(w_i).
+    Cada tupla em `contributions` é (ativo_label, z_raw_ou_direcional, s_i, w_i).
+    Nota: quando z_i já vem com sinal direcional aplicado, s_i deve ser passado como +1.0
+    para evitar dupla inversão; o sinal s_i real do ativo (-1 para invertidos, +1 para demais)
+    é mantido em `s_i` para auditoria na tabela.
     """
     valid = [
-        (asset, float(z_raw), float(s_i), float(w_i))
-        for asset, z_raw, s_i, w_i in contributions
-        if np.isfinite(z_raw) and np.isfinite(s_i) and np.isfinite(w_i) and w_i > 0
+        (asset, float(z_val), float(s_i), float(w_i))
+        for asset, z_val, s_i, w_i in contributions
+        if np.isfinite(z_val) and np.isfinite(w_i) and w_i > 0
     ]
     if not valid:
         return np.nan, "SEM DADOS", "#888888", pd.DataFrame()
 
     weights = np.array([item[3] for item in valid], dtype=float)
-    z_signed = np.array([item[2] * item[1] for item in valid], dtype=float)
+    z_arr = np.array([item[1] for item in valid], dtype=float)
     total_w = float(weights.sum())
-    rss = float((weights * z_signed).sum() / total_w)
+    rss = float((weights * z_arr).sum() / total_w)
 
     if rss > 1.0:
         regime, color = "RISK-ON FORTE", UP
@@ -183,16 +184,51 @@ def calculate_risk_sentiment_score(
     detail_df = pd.DataFrame([
         {
             "Ativo": item[0],
-            "Z_19d (bruto)": item[1],
             "s_i": int(item[2]),
-            "s_i · Z_19d": item[2] * item[1],
             "w_i": item[3],
-            "Contrib. Pond.": (item[3] * item[2] * item[1]) / total_w,
+            "Z_20d (dir)": item[1],
+            "Contrib. Pond.": (item[3] * item[1]) / total_w,
         }
         for item in valid
     ]).sort_values("Contrib. Pond.", ascending=False)
 
     return rss, regime, color, detail_df
+
+
+def build_rss_contribution_figure(detail_df: pd.DataFrame) -> go.Figure:
+    """Gráfico horizontal com os 12 maiores contribuintes positivos e negativos do RSS_t."""
+    ordered = pd.concat([
+        detail_df.sort_values("Contrib. Pond.", ascending=False).head(6),
+        detail_df.sort_values("Contrib. Pond.", ascending=True).head(6),
+    ]).drop_duplicates(subset=["Ativo"]).sort_values("Contrib. Pond.", ascending=True)
+
+    colors = [UP if v >= 0 else DOWN for v in ordered["Contrib. Pond."]]
+    fig = go.Figure(
+        go.Bar(
+            x=ordered["Contrib. Pond."],
+            y=ordered["Ativo"],
+            orientation="h",
+            marker=dict(color=colors),
+            text=[f"{v:+.4f}" for v in ordered["Contrib. Pond."]],
+            textposition="outside",
+            hovertemplate=(
+                "<b>%{y}</b><br>"
+                "Contribuição RSS: %{x:+.4f}<extra></extra>"
+            ),
+        )
+    )
+    fig.add_vline(x=0, line_width=1, line_dash="dash", line_color="rgba(255,255,255,0.25)")
+    fig.update_layout(
+        height=320,
+        template="plotly_dark",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(255,255,255,0.02)",
+        margin=dict(l=10, r=55, t=24, b=10),
+        xaxis=dict(title="Contribuição Ponderada para RSS_t", gridcolor="rgba(255,255,255,0.06)"),
+        yaxis=dict(title=""),
+        font=dict(size=11),
+    )
+    return fig
 
 
 def _is_ny_rth_open(now_ny: pd.Timestamp) -> bool:
@@ -321,4 +357,151 @@ def fetch_and_process_data(
     except Exception as exc:
         raise RuntimeError("Falha ao baixar dados do Yahoo Finance") from exc
 
-    processed: Dict[str, pd.DataFrame]
+    processed: Dict[str, pd.DataFrame] = {}
+    now_brt = pd.Timestamp.now(tz=TIMEZONE_BRT)
+    now_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
+
+    for ticker in tickers:
+        try:
+            is_inverted = ticker in INVERTED_TICKERS
+            sign = -1.0 if is_inverted else 1.0
+
+            daily_change_pct = np.nan
+            z_ret, z_amp = np.nan, np.nan
+            df_d = _extract_ticker_df(raw_daily, ticker, len(tickers))
+            if not df_d.empty and "Close" in df_d.columns:
+                df_d = df_d.dropna(subset=["Close"])
+                pct_live = df_d["Close"].pct_change() * 100.0
+                if len(pct_live.dropna()) >= 1:
+                    daily_change_pct = float(pct_live.dropna().iloc[-1])
+
+                df_z = df_d
+                if closed_only:
+                    idx = df_z.index.tz_localize(None) if df_z.index.tz is not None else df_z.index
+                    today_ny = now_ny.tz_localize(None).normalize()
+                    df_z = df_z[idx.normalize() < today_ny]
+
+                pct_z = df_z["Close"].pct_change() * 100.0
+                z_ret = zscore_last(pct_z * sign)
+                if {"High", "Low"}.issubset(df_z.columns):
+                    z_amp = zscore_last(log_range_return(df_z["High"], df_z["Low"]), Z_WINDOW)
+
+            above_sma20_5m = np.nan
+            df_5m = _extract_ticker_df(raw_intraday_5m, ticker, len(tickers))
+            if not df_5m.empty and "Close" in df_5m.columns:
+                df_5m = df_5m.dropna(subset=["Close"]).copy()
+                if not df_5m.empty:
+                    df_5m = _normalize_tz(df_5m)
+                    if closed_only:
+                        df_5m = df_5m[df_5m.index < now_brt.floor("5min")]
+                    if len(df_5m) >= SMA_5M_PERIOD:
+                        sma20_5m = df_5m["Close"].rolling(window=SMA_5M_PERIOD).mean().iloc[-1]
+                        last_close_5m = df_5m["Close"].iloc[-1]
+                        if pd.notna(sma20_5m) and pd.notna(last_close_5m):
+                            raw_above = bool(last_close_5m > sma20_5m)
+                            above_sma20_5m = (not raw_above) if is_inverted else raw_above
+
+            df_1m = _extract_ticker_df(raw_intraday_1m, ticker, len(vwap_tickers))
+            vwap_rth, above_vwap_rth = calculate_rth_anchored_vwap(
+                ticker, df_1m, now_ny=now_ny, closed_only=closed_only, is_inverted=is_inverted
+            )
+
+            df = _extract_ticker_df(raw_intraday_15m, ticker, len(tickers))
+            if df.empty or "Close" not in df.columns:
+                continue
+            df = df.dropna(subset=["Close"]).copy()
+            if df.empty:
+                continue
+
+            df = _normalize_tz(df)
+
+            if closed_only:
+                df = df[df.index < now_brt.floor("15min")]
+
+            rsi = calculate_rsi_wilder(df["Close"], period=rsi_len)
+            if sign < 0:
+                rsi = 100.0 - rsi
+
+            df["RSI"] = rsi
+            df["RSI_MA"] = rsi.rolling(window=ma_len).mean()
+            df = df.dropna(subset=["RSI", "RSI_MA"])
+            if len(df) < 2:
+                continue
+
+            df["Spread"] = df["RSI"] - df["RSI_MA"]
+            df["Acima_Media"] = df["RSI"] > df["RSI_MA"]
+            df["Daily_Change_Pct"] = daily_change_pct
+            df["Above_SMA20_5m"] = above_sma20_5m
+            df["VWAP_RTH"] = vwap_rth
+            df["Above_VWAP_RTH"] = above_vwap_rth
+            df["Z_Score_20d"] = z_ret
+            df["Z_Score_Amp_20d"] = z_amp
+            processed[ticker] = df
+        except Exception:
+            continue
+
+    if not processed:
+        raise RuntimeError("Yahoo Finance retornou dados vazios")
+    return processed
+
+
+# ----------------------------------------------------------------------------
+# Painel de resumo (termômetro + RSS + cards de amplitude)
+# ----------------------------------------------------------------------------
+SUMMARY_CSS = """
+<style>
+.vm-hero{border:1px solid rgba(255,255,255,.10);border-radius:14px;padding:16px 20px;
+  background:linear-gradient(135deg,rgba(255,255,255,.04),rgba(255,255,255,.01));margin-bottom:12px}
+.vm-hero-top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+.vm-kicker{font-size:.72rem;letter-spacing:.08em;text-transform:uppercase;opacity:.6}
+.vm-verdict{font-size:1.7rem;font-weight:800;line-height:1.1}
+.vm-score{font-size:2.2rem;font-weight:800;line-height:1}
+.vm-score small{font-size:.9rem;font-weight:500;opacity:.6}
+.vm-gauge{position:relative;height:12px;border-radius:8px;margin:14px 0 4px;
+  background:linear-gradient(90deg,#ef4444 0%,#f59e0b 50%,#10b981 100%)}
+.vm-marker{position:absolute;top:-5px;width:4px;height:22px;background:#fff;border-radius:2px;
+  box-shadow:0 0 0 2px rgba(0,0,0,.45);transform:translateX(-50%)}
+.vm-scale{display:flex;justify-content:space-between;font-size:.68rem;opacity:.5}
+.vm-card{border:1px solid rgba(255,255,255,.10);border-radius:12px;padding:12px 14px;
+  background:rgba(255,255,255,.025);height:100%}
+.vm-card-title{font-size:.78rem;font-weight:600;opacity:.85}
+.vm-card-sub{font-size:.66rem;opacity:.5;margin-bottom:6px}
+.vm-pct{font-size:1.9rem;font-weight:800;line-height:1.1}
+.vm-count{font-size:.75rem;opacity:.7;margin-left:6px;font-weight:500}
+.vm-bar{display:flex;height:8px;border-radius:6px;overflow:hidden;margin:8px 0 4px;background:rgba(255,255,255,.08)}
+.vm-legend{display:flex;justify-content:space-between;font-size:.68rem;opacity:.75}
+</style>
+"""
+
+
+def _tone(pct: float) -> str:
+    if pct is None or not np.isfinite(pct):
+        return "#888888"
+    if pct >= 60:
+        return UP
+    if pct <= 40:
+        return DOWN
+    return AMBER
+
+
+def _verdict(score: float):
+    if score >= 70:
+        return "RISK-ON FORTE", UP
+    if score >= 55:
+        return "RISK-ON", UP
+    if score > 45:
+        return "NEUTRO / DIVIDIDO", AMBER
+    if score > 30:
+        return "RISK-OFF", DOWN
+    return "RISK-OFF FORTE", DOWN
+
+
+def _breadth_card(title: str, subtitle: str, up: int, down: int, up_lbl="Acima", down_lbl="Abaixo") -> str:
+    total = up + down
+    if total == 0:
+        return (
+            f'<div class="vm-card"><div class="vm-card-title">{title}</div>'
+            f'<div class="vm-card-sub">{subtitle}</div><div class="vm-pct">–</div></div>'
+        )
+    pct = up / total * 100.0
+    color = _tone(pct)
