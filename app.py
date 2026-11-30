@@ -762,10 +762,9 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
 # GEX 0DTE (Yahoo Finance + Black-Scholes)
 # ----------------------------------------------------------------------------
 # yf = ticker no Yahoo; roots = prefixos OCC aceitos para 0DTE (SPXW e NDXP liquidam no fechamento, PM-settled)
-GEX_ASSETS: Dict[str, Dict[str, object]] = {
-    "SPX": {"yf": "^SPX", "roots": {"SPX"}},
+GEX_ASSETS: Dict[str, Dict[str, object]] =
     "SPY": {"yf": "SPY", "roots": {"SPY"}},
-    "NDX": {"yf": "^NDX", "roots": {"NDX"}},
+  
     "QQQ": {"yf": "QQQ", "roots": {"QQQ"}},
 }
 GEX_CONTRACT_MULTIPLIER = 100
