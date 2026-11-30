@@ -212,19 +212,27 @@ def calculate_unweighted_rss(detail_df: pd.DataFrame) -> Tuple[float, str, str]:
     return rss_eq, regime, color
 
 
-def build_rss_contribution_figure(detail_df: pd.DataFrame) -> go.Figure:
-    """Gráfico horizontal com TODOS os ativos que entram no RSS_t, ordenados por contribuição."""
-    ordered = detail_df.sort_values("Contrib. Pond.", ascending=True)
+def build_rss_contribution_figure(
+    detail_df: pd.DataFrame, value_col: str = "Contrib. Pond."
+) -> go.Figure:
+    """Gráfico horizontal com TODOS os ativos do RSS_t, ordenados por contribuição.
+    `value_col`: "Contrib. Pond." (ponderado) ou "Contrib. s/ Pond." (sem ponderação)."""
+    ordered = detail_df.sort_values(value_col, ascending=True)
     n_assets = len(ordered)
+    axis_title = (
+        "Contribuição Ponderada para RSS_t"
+        if value_col == "Contrib. Pond."
+        else "Contribuição sem Ponderação para RSS_t"
+    )
 
-    colors = [UP if v >= 0 else DOWN for v in ordered["Contrib. Pond."]]
+    colors = [UP if v >= 0 else DOWN for v in ordered[value_col]]
     fig = go.Figure(
         go.Bar(
-            x=ordered["Contrib. Pond."],
+            x=ordered[value_col],
             y=ordered["Ativo"],
             orientation="h",
             marker=dict(color=colors),
-            text=[f"{v:+.4f}" for v in ordered["Contrib. Pond."]],
+            text=[f"{v:+.4f}" for v in ordered[value_col]],
             textposition="outside",
             hovertemplate=(
                 "<b>%{y}</b><br>"
@@ -239,7 +247,7 @@ def build_rss_contribution_figure(detail_df: pd.DataFrame) -> go.Figure:
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(255,255,255,0.02)",
         margin=dict(l=10, r=55, t=24, b=10),
-        xaxis=dict(title="Contribuição Ponderada para RSS_t", gridcolor="rgba(255,255,255,0.06)"),
+        xaxis=dict(title=axis_title, gridcolor="rgba(255,255,255,0.06)"),
         yaxis=dict(
             title="",
             type="category",
@@ -854,9 +862,16 @@ def render_dashboard(
         with st.expander("Detalhe e Contribuição do Risk Sentiment Score (RSS_t)"):
             col_chart, col_tbl = st.columns([1.15, 1.0])
             with col_chart:
+                chart_mode = st.radio(
+                    "Visualização do gráfico",
+                    options=["Ponderado", "Sem ponderação"],
+                    horizontal=True,
+                    key="rss_chart_mode",
+                )
+                chart_col = "Contrib. Pond." if chart_mode == "Ponderado" else "Contrib. s/ Pond."
                 stretch(
                     st.plotly_chart,
-                    build_rss_contribution_figure(rss_detail_df),
+                    build_rss_contribution_figure(rss_detail_df, chart_col),
                     key="chart_rss_contrib",
                     config={"displayModeBar": False},
                 )
