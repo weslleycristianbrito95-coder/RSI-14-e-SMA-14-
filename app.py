@@ -5,6 +5,7 @@ Pronto para deploy via GitHub (Streamlit Community Cloud): arquivo principal = a
 
 from dataclasses import dataclass
 from datetime import datetime, time
+import time as _time
 from typing import Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -995,6 +996,7 @@ class AssetGEXMetrics:
     put_wall_strike: float
     put_wall_gex: float
     detail_df: pd.DataFrame
+    error: str = ""
 
 
 def bs_gamma_vec(S: float, K: np.ndarray, T: float, r: float, sigma: np.ndarray, q: float = 0.0) -> np.ndarray:
@@ -1036,17 +1038,31 @@ def calculate_asset_gex(
     max_expirations: Optional[int] = 4,
     use_volume_weighting: bool = False,
 ) -> AssetGEXMetrics:
-    empty = lambda spot=0.0, df=None: AssetGEXMetrics(  # noqa: E731
-        ticker_symbol, spot, 0.0, 0.0, 0.0, 0.0, 0.0, df if df is not None else pd.DataFrame()
-    )
+    def empty(spot: float = 0.0, df: Optional[pd.DataFrame] = None, err: str = "") -> AssetGEXMetrics:
+        return AssetGEXMetrics(
+            ticker_symbol, spot, 0.0, 0.0, 0.0, 0.0, 0.0,
+            df if df is not None else pd.DataFrame(), err,
+        )
+
+    def attempt(fn, tries: int = 3):
+        """Executa fn com tentativas e espera crescente (Yahoo costuma limitar requisições)."""
+        last_exc: Optional[Exception] = None
+        for i in range(tries):
+            try:
+                return fn()
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                _time.sleep(1.5 * (i + 1))
+        raise last_exc  # type: ignore[misc]
+
     tk = yf.Ticker(ticker_symbol)
     try:
-        history = tk.history(period="5d")
-        if history.empty:
-            return empty()
+        history = attempt(lambda: tk.history(period="5d"))
+        if history is None or history.empty or history["Close"].dropna().empty:
+            return empty(err="Sem histórico de preço (Yahoo retornou vazio)")
         spot = float(history["Close"].dropna().iloc[-1])
-    except Exception:
-        return empty()
+    except Exception as exc:  # noqa: BLE001
+        return empty(err=f"Falha ao obter preço: {type(exc).__name__}: {exc}")
 
     if q is None:
         q = get_dividend_yield(tk, ticker_symbol)
@@ -1135,11 +1151,19 @@ def calculate_asset_gex(
 @st.cache_data(ttl=300, show_spinner=False)
 def fetch_gex_all(
     tickers: Tuple[str, ...], r: float, max_expirations: int, use_volume_weighting: bool
-) -> Dict[str, AssetGEXMetrics]:
-    return {
-        t: calculate_asset_gex(t, r=r, max_expirations=max_expirations, use_volume_weighting=use_volume_weighting)
-        for t in tickers
-    }
+) -> Dict[str, dict]:
+    # Retorna dicts simples: dataclasses definidas no script podem falhar ao serem
+    # serializadas pelo st.cache_data (PicklingError após rerun do script).
+    out: Dict[str, dict] = {}
+    for t in tickers:
+        try:
+            m = calculate_asset_gex(
+                t, r=r, max_expirations=max_expirations, use_volume_weighting=use_volume_weighting
+            )
+        except Exception:
+            m = AssetGEXMetrics(t, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, pd.DataFrame())
+        out[t] = dict(vars(m))
+    return out
 
 
 def build_gex_figure(metrics_map: Dict[str, AssetGEXMetrics], band_pct: float) -> go.Figure:
@@ -1206,7 +1230,8 @@ def render_gex_tab() -> None:
         fetch_gex_all.clear()
 
     with st.spinner("Baixando cadeias de opções (pode levar alguns segundos)..."):
-        metrics_map = fetch_gex_all(tuple(GEX_TICKERS), float(r), int(max_exp), bool(use_vol))
+        raw_map = fetch_gex_all(tuple(GEX_TICKERS), float(r), int(max_exp), bool(use_vol))
+    metrics_map = {t: AssetGEXMetrics(**d) for t, d in raw_map.items()}
 
     now = datetime.now(MARKET_TZ)
     st.caption(f"Cálculo em cache por 5 min · consultado em {now.strftime('%d/%m/%Y %H:%M:%S (%Z)')}")
@@ -1301,17 +1326,29 @@ def main() -> None:
     tab_macro, tab_gex = st.tabs(["📊 Viés Macro 15M", "🧲 GEX · Call/Put Wall"])
 
     with tab_macro:
-        if auto_refresh:
-            @st.fragment(run_every=30)
-            def auto_updating_view():
-                render_dashboard(*args)
+        try:
+            if auto_refresh:
+                @st.fragment(run_every=30)
+                def auto_updating_view():
+                    try:
+                        render_dashboard(*args)
+                    except Exception as exc:
+                        st.error("Erro na aba Viés Macro:")
+                        st.exception(exc)
 
-            auto_updating_view()
-        else:
-            render_dashboard(*args)
+                auto_updating_view()
+            else:
+                render_dashboard(*args)
+        except Exception as exc:
+            st.error("Erro na aba Viés Macro:")
+            st.exception(exc)
 
     with tab_gex:
-        render_gex_tab()
+        try:
+            render_gex_tab()
+        except Exception as exc:
+            st.error("Erro na aba GEX:")
+            st.exception(exc)
 
 
 if __name__ == "__main__":
