@@ -6,3 +6,6 @@ pandas>=2.0.0
 plotly>=5.18.0
 pytz>=2023.3
 yfinance>=0.2.40
+-r requirements.txt
+pytest>=8.0
+py_vollib>=1.0.1   # opcional: valida bs_gamma contra a biblioteca de referência
