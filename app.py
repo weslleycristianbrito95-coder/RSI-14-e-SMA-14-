@@ -92,6 +92,11 @@ DEFAULT_RSS_WEIGHTS: Dict[str, float] = {
 # Universo do painel GEX (precisam ter cadeia de opções no Yahoo)
 GEX_UNIVERSE = ["QQQ", "SPY", "^NDX", "^SPX", "IWM", "DIA", "NVDA", "TSLA", "AAPL", "MSFT", "AMZN"]
 GEX_DEFAULT = ["QQQ", "SPY", "^NDX", "^SPX"]
+GEX_WEIGHT_OPTIONS = {
+    "Volume × Open Interest": gex.WEIGHT_VOL_OI,
+    "Volume intradiário": gex.WEIGHT_VOLUME,
+    "Open Interest": gex.WEIGHT_OI,
+}
 
 RSI_PERIOD = 14
 RSI_MA_PERIOD = 20
@@ -1086,7 +1091,7 @@ def render_gex(
         st.info("Selecione ao menos um ativo na barra lateral (seção GEX).")
         return
 
-    weight_mode = gex.WEIGHT_VOLUME if weight_label.startswith("Volume") else gex.WEIGHT_OI
+    weight_mode = GEX_WEIGHT_OPTIONS[weight_label]
     with st.spinner("Calculando GEX (cadeia de opções)..."):
         results = load_gex(tuple(symbols), int(max_expirations), weight_mode, float(window_pct), float(rate))
 
@@ -1101,8 +1106,10 @@ def render_gex(
             "Spot": spot,
             "Vencimentos": exps[0] if len(exps) == 1 else f"{exps[0]} → {exps[-1]}",
             "Contratos": r["n_contracts"],
-            "GEX Total ($M)": r["gex_total"] / 1e6,
-            "Regime": gex.gex_regime(r["gex_total"]),
+            "Call GEX ($M)": r["call_gex"] / 1e6,
+            "Put GEX ($M)": r["put_gex"] / 1e6,
+            "Net GEX ($M)": r["net_gex"] / 1e6,
+            "Regime": gex.gex_regime(r["net_gex"]),
             "Call Wall": r["call_wall"],
             "Put Wall": r["put_wall"],
             "Zero Gamma": zg,
@@ -1116,9 +1123,10 @@ def render_gex(
 
     table = pd.DataFrame(rows)
     styled = _style_map(table.style, hl_status, ["Spot vs ZG"])
-    styled = _style_map(styled, hl_sign, ["GEX Total ($M)"])
+    styled = _style_map(styled, hl_sign, ["Net GEX ($M)"])
     styled = styled.format({
-        "Spot": "{:,.2f}", "Contratos": "{:,}", "GEX Total ($M)": "{:+,.1f}",
+        "Spot": "{:,.2f}", "Contratos": "{:,}", "Call GEX ($M)": "{:,.1f}",
+        "Put GEX ($M)": "{:,.1f}", "Net GEX ($M)": "{:+,.1f}",
         "Call Wall": "{:,.1f}", "Put Wall": "{:,.1f}", "Zero Gamma": "{:,.2f}",
     }, na_rep="-")
     stretch(st.dataframe, styled, hide_index=True)
@@ -1144,8 +1152,8 @@ def render_gex(
         )
 
     st.caption(
-        f"GEX = ±Gamma(BSM) × {'Volume' if weight_mode == gex.WEIGHT_VOLUME else 'Open Interest'} × 100 × S² × 0,01 "
-        "(US$ por 1% de movimento; calls +, puts −). CW/PW = strike de maior GEX de calls / puts; "
+        f"GEX = Σ sinal × Gamma(BSM) × {weight_label} × S² × 0,01 × 100 (calls +, puts −). "
+        "Net GEX = Call GEX − Put GEX. CW/PW = strike de maior GEX de calls / de maior GEX (em módulo) de puts; "
         "ZG = spot em que o GEX líquido muda de sinal. Vencimentos já encerrados (após 16:00 ET) são ignorados. "
         "É um proxy: não mede o posicionamento real dos dealers, e os dados do Yahoo têm atraso."
     )
@@ -1197,7 +1205,7 @@ def main() -> None:
         st.header("GEX")
         gex_symbols = st.multiselect("Ativos", GEX_UNIVERSE, default=GEX_DEFAULT)
         gex_exp = st.slider("Vencimentos (1 = 0DTE / mais próximo)", min_value=1, max_value=6, value=1)
-        gex_weight = st.radio("Ponderação", ["Volume intradiário", "Open Interest"], index=0)
+        gex_weight = st.radio("Ponderação", list(GEX_WEIGHT_OPTIONS), index=0)
         gex_window = st.slider("Janela de strikes (± % do spot)", min_value=3, max_value=20, value=10)
         gex_rate = st.number_input("Taxa livre de risco (% a.a.)", 0.0, 15.0, gex.DEFAULT_RATE * 100, step=0.25) / 100.0
         gex_auto = st.checkbox(f"Auto-atualizar GEX ({GEX_REFRESH_S}s)", value=False)
