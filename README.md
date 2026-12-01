@@ -1,21 +1,45 @@
-# 📈 Scanner Intraday RSI vs. SMA para ETFs e Ativos dos EUA
+# Viés Macro 15M + GEX
 
-Dashboard interativo desenvolvido em **Python** utilizando **Streamlit** e **Plotly** para monitoramento em tempo real (gráficos de 5 minutos) da relação entre o **RSI (Relative Strength Index)** e sua **Média Móvel (SMA)** para os principais ETFs e ativos de tecnologia americanos.
+Dashboard Streamlit com duas abas:
 
----
+1. **Viés Macro 15M** — RSI(14) vs SMA(20) em 15m, preço vs EMA8 30m, VWAP RTH ancorada (1m), Z-Scores (retorno e amplitude, 20d) e Risk Sentiment Score (RSS_t) ponderado / sem ponderação.
+2. **GEX** — Gamma Exposure por **volume intradiário** (ou Open Interest), com **Call Wall**, **Put Wall** e **Zero Gamma** para QQQ, SPY, ^NDX, ^SPX (e outros). Padrão: apenas o vencimento mais próximo (0DTE).
 
-## 🚀 Funcionalidades
+Dados: [yfinance](https://github.com/ranaroussi/yfinance) (Yahoo Finance, com atraso).
 
-- **Monitoramento em tempo real (Intraday 5m):** Acompanha cruzamentos e tendências de curto prazo.
-- **Tabela de Resumo Estilizada:** Destaca rapidamente ativos que estão com o RSI acima ou abaixo da média móvel.
-- **Gráficos Dinâmicos em Subplots:** Visualização limpa e integrada via Plotly com linhas de sobrecompra (70) e sobrevenda (30).
-- **Auto-Refresh:** Atualização automática configurável a cada 30 segundos.
+## Rodar localmente
 
----
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+streamlit run app.py
+```
 
-## 🛠️ Como Executar Localmente
+## Deploy (Streamlit Community Cloud)
 
-1. **Clone o repositório:**
-   ```bash
-   git clone [https://github.com/SEU_USUARIO/etf-intraday-dashboard.git](https://github.com/SEU_USUARIO/etf-intraday-dashboard.git)
-   cd etf-intraday-dashboard
+1. Suba o repositório no GitHub.
+2. Em share.streamlit.io, aponte para `app.py` (branch `main`). Nenhum secret é necessário.
+
+## Estrutura
+
+| Arquivo | Função |
+|---|---|
+| `app.py` | Interface Streamlit e indicadores do Viés Macro |
+| `gex.py` | Cálculo de GEX (sem Streamlit; testável) |
+| `tests/test_gex.py` | Testes do gamma e do GEX |
+
+## Metodologia do GEX
+
+- Gamma Black-Scholes-Merton vetorizado em NumPy (equivalente a `py_vollib.black_scholes_merton.greeks.analytical.gamma`, validado nos testes quando `py_vollib` está instalado).
+- `GEX = ±Gamma × Peso × 100 × S² × 0,01` (US$ por 1% de movimento; calls +, puts −).
+- Zero Gamma: reprecifica a cadeia numa grade de ±8% ao redor do spot e acha o cruzamento do GEX líquido por zero.
+- Vencimentos já encerrados (após 16:00 ET) são ignorados; piso de 1h de tempo até o vencimento para evitar gamma explosivo.
+
+> **Aviso:** GEX por volume/OI com convenção calls +/puts − é um *proxy*; não representa o posicionamento real dos dealers. Material educacional, não é recomendação de investimento.
+
+## Testes
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
