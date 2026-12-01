@@ -2,7 +2,7 @@ import math
 import sys
 from pathlib import Path
 
-import pandas as pd
+import pandas as pd255
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
