@@ -9,13 +9,16 @@ Metodologia
   VETORIZADA em NumPy. É numericamente idêntico a
   ``py_vollib.black_scholes_merton.greeks.analytical.gamma`` (validado nos
   testes), mas ~100x mais rápido que chamar a biblioteca linha a linha.
-* GEX por contrato, em US$ nominais por movimento de 1% no spot:
+* GEX por contrato (padrão: Volume x Open Interest):
 
-      GEX = sinal * Gamma * Peso * 100 * S^2 * 0.01
+      GEX_k = sum_i sinal_i * Gamma_i * Volume_i * OI_i * S^2 * 0.01 * M
 
-  sinal = +1 para calls, -1 para puts; Peso = volume intradiário (padrão)
-  ou open interest.
-* Call Wall / Put Wall: strike com maior GEX de calls / menor GEX de puts.
+  sinal = +1 para calls, -1 para puts; M = 100 (multiplicador do contrato).
+  Modos alternativos de peso: só volume ou só open interest.
+* Call GEX = soma do GEX das calls; Put GEX = soma em módulo do GEX das puts;
+  Net GEX = Call GEX - Put GEX.
+* Call Wall / Put Wall: strike com o MAIOR GEX de calls / o MAIOR GEX (em
+  módulo) de puts.
 * Zero Gamma (gamma flip): spot hipotético em que o GEX líquido muda de sinal
   (reprecifica todas as opções numa grade de spots ao redor do preço atual).
 
@@ -45,6 +48,7 @@ ZERO_GAMMA_POINTS = 161
 
 WEIGHT_VOLUME = "volume"
 WEIGHT_OI = "open_interest"
+WEIGHT_VOL_OI = "vol_oi"        # Volume x Open Interest (padrão)
 
 RAW_COLUMNS = ["expiration", "type", "strike", "iv", "volume", "open_interest", "T"]
 
@@ -76,7 +80,7 @@ def compute_gex_frame(
     spot: float,
     r: float = DEFAULT_RATE,
     q: float = 0.0,
-    weight_mode: str = WEIGHT_VOLUME,
+    weight_mode: str = WEIGHT_VOL_OI,
     window_pct: float = DEFAULT_WINDOW_PCT,
 ) -> pd.DataFrame:
     """Filtra a cadeia e calcula gamma/GEX por contrato.
@@ -87,9 +91,17 @@ def compute_gex_frame(
     if raw is None or raw.empty or not np.isfinite(spot) or spot <= 0:
         return pd.DataFrame(columns=RAW_COLUMNS + ["weight", "gamma", "sign", "gex"])
 
-    w_col = WEIGHT_VOLUME if weight_mode == WEIGHT_VOLUME else WEIGHT_OI
     df = raw.copy()
-    df["weight"] = df[w_col].astype(float)
+    vol = df["volume"].astype(float)
+    oi = df["open_interest"].astype(float)
+    if weight_mode == WEIGHT_VOL_OI:
+        df["weight"] = vol * oi
+    elif weight_mode == WEIGHT_VOLUME:
+        df["weight"] = vol
+    elif weight_mode == WEIGHT_OI:
+        df["weight"] = oi
+    else:
+        raise ValueError(f"weight_mode inválido: {weight_mode!r}")
 
     keep = (
         (df["weight"] > 0)
@@ -140,7 +152,7 @@ def zero_gamma_level(
 def summarize_gex(df: pd.DataFrame, spot: float, r: float = DEFAULT_RATE, q: float = 0.0) -> Dict[str, Any]:
     """Agrega o GEX por strike e extrai total, walls e zero gamma."""
     out: Dict[str, Any] = {
-        "gex_total": 0.0,
+        "gex_total": 0.0, "net_gex": 0.0, "call_gex": 0.0, "put_gex": 0.0,
         "call_wall": float("nan"), "call_wall_gex": 0.0,
         "put_wall": float("nan"), "put_wall_gex": 0.0,
         "zero_gamma": float("nan"),
@@ -157,7 +169,11 @@ def summarize_gex(df: pd.DataFrame, spot: float, r: float = DEFAULT_RATE, q: flo
     )
     by_strike["net"] = by_strike["call"] + by_strike["put"]
 
-    out["gex_total"] = float(df["gex"].sum())
+    # put_gex em módulo: Net GEX = Call GEX - Put GEX (equivale a somar o GEX com sinal)
+    out["call_gex"] = float(by_strike["call"].sum())
+    out["put_gex"] = float(-by_strike["put"].sum())
+    out["net_gex"] = out["call_gex"] - out["put_gex"]
+    out["gex_total"] = out["net_gex"]
     out["by_strike"] = by_strike
     out["n_contracts"] = int(len(df))
     if (by_strike["call"] > 0).any():
@@ -267,7 +283,7 @@ def calculate_asset_gex(
     r: float = DEFAULT_RATE,
     q: Optional[float] = None,
     max_expirations: int = 1,
-    weight_mode: str = WEIGHT_VOLUME,
+    weight_mode: str = WEIGHT_VOL_OI,
     window_pct: float = DEFAULT_WINDOW_PCT,
     now: Optional[pd.Timestamp] = None,
 ) -> Dict[str, Any]:
