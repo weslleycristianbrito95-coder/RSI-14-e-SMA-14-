@@ -1,0 +1,3 @@
+-r requirements.txt
+pytest>=8.0
+py_vollib>=1.0.1   # opcional: valida bs_gamma contra a biblioteca de referência
