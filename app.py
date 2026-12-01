@@ -3,7 +3,7 @@ Viés Macro 15M — RSI vs SMA, Risk Sentiment Score (RSS) e GEX intradiário.
 
 Abas:
   1. Viés Macro 15M : RSI(14) vs SMA(20) em 15m, EMA8 30m, VWAP RTH 1m, Z-Scores, RSS_t.
-  2. GEX            : Gamma Exposure por volume/OI (Call Wall, Put Wall, Zero Gamma).
+  2. GEX            : GEX/DEX (método do engine v4, peso Volume × OI), Call Wall, Put Wall, Gamma Flip, Zero Gamma.
 
 Executar:  streamlit run app.py
 """
@@ -1025,7 +1025,7 @@ def build_gex_figure(results: Dict[str, dict], ncols: int = 2) -> go.Figure:
     def title(sym: str, r: dict) -> str:
         return (
             f"<b>{sym}</b> · Spot {r['spot']:,.2f} · CW {_fmt_level(r['call_wall'])} · "
-            f"PW {_fmt_level(r['put_wall'])} · ZG {_fmt_level(r['zero_gamma'])}"
+            f"PW {_fmt_level(r['put_wall'])} · Flip {_fmt_level(r['gamma_flip'])} · ZG {_fmt_level(r['zero_gamma'])}"
         )
 
     fig = make_subplots(
@@ -1039,17 +1039,19 @@ def build_gex_figure(results: Dict[str, dict], ncols: int = 2) -> go.Figure:
         strikes = bs.index.to_numpy(dtype=float)
         width = float(np.median(np.diff(strikes))) * 0.8 if len(strikes) > 1 else 1.0
 
+        # Valores já em US$ milhões (calls +, puts −)
         fig.add_trace(go.Bar(
-            x=strikes, y=bs["call"] / 1e6, width=width, marker_color=UP, name="Calls",
+            x=strikes, y=bs["call"], width=width, marker_color=UP, name="Calls",
             hovertemplate="Strike %{x:,.2f}<br>Calls %{y:,.1f} M<extra></extra>"), row=row, col=col)
         fig.add_trace(go.Bar(
-            x=strikes, y=bs["put"] / 1e6, width=width, marker_color=DOWN, name="Puts",
+            x=strikes, y=bs["put"], width=width, marker_color=DOWN, name="Puts",
             hovertemplate="Strike %{x:,.2f}<br>Puts %{y:,.1f} M<extra></extra>"), row=row, col=col)
 
         marks = (
             (r["spot"], "#ffffff", "dash", "Spot"),
             (r["call_wall"], UP, "dashdot", "CW"),
             (r["put_wall"], DOWN, "dashdot", "PW"),
+            (r["gamma_flip"], "#a98bff", "dot", "Flip"),
             (r["zero_gamma"], AMBER, "dot", "ZG"),
         )
         for xv, colr, dash, txt in marks:
@@ -1061,7 +1063,7 @@ def build_gex_figure(results: Dict[str, dict], ncols: int = 2) -> go.Figure:
                 )
         fig.update_xaxes(tickfont=dict(size=10), showgrid=False, row=row, col=col)
         fig.update_yaxes(
-            title_text="GEX (US$ M / 1%)" if col == 1 else None,
+            title_text="GEX (US$ M)" if col == 1 else None,
             tickfont=dict(size=10), gridcolor="rgba(255,255,255,0.06)", row=row, col=col,
         )
 
@@ -1106,12 +1108,14 @@ def render_gex(
             "Spot": spot,
             "Vencimentos": exps[0] if len(exps) == 1 else f"{exps[0]} → {exps[-1]}",
             "Contratos": r["n_contracts"],
-            "Call GEX ($M)": r["call_gex"] / 1e6,
-            "Put GEX ($M)": r["put_gex"] / 1e6,
-            "Net GEX ($M)": r["net_gex"] / 1e6,
+            "Call GEX ($M)": r["call_gex"],
+            "Put GEX ($M)": r["put_gex"],
+            "Net GEX ($M)": r["net_gex"],
+            "Net DEX ($M)": r["net_dex"],
             "Regime": gex.gex_regime(r["net_gex"]),
             "Call Wall": r["call_wall"],
             "Put Wall": r["put_wall"],
+            "Gamma Flip": r["gamma_flip"],
             "Zero Gamma": zg,
             "Spot vs ZG": ("ACIMA" if spot > zg else "ABAIXO") if np.isfinite(zg) else "-",
         })
@@ -1123,11 +1127,12 @@ def render_gex(
 
     table = pd.DataFrame(rows)
     styled = _style_map(table.style, hl_status, ["Spot vs ZG"])
-    styled = _style_map(styled, hl_sign, ["Net GEX ($M)"])
+    styled = _style_map(styled, hl_sign, ["Net GEX ($M)", "Net DEX ($M)"])
     styled = styled.format({
-        "Spot": "{:,.2f}", "Contratos": "{:,}", "Call GEX ($M)": "{:,.1f}",
-        "Put GEX ($M)": "{:,.1f}", "Net GEX ($M)": "{:+,.1f}",
-        "Call Wall": "{:,.1f}", "Put Wall": "{:,.1f}", "Zero Gamma": "{:,.2f}",
+        "Spot": "{:,.2f}", "Contratos": "{:,}", "Call GEX ($M)": "{:+,.1f}",
+        "Put GEX ($M)": "{:+,.1f}", "Net GEX ($M)": "{:+,.1f}", "Net DEX ($M)": "{:+,.1f}",
+        "Call Wall": "{:,.1f}", "Put Wall": "{:,.1f}",
+        "Gamma Flip": "{:,.1f}", "Zero Gamma": "{:,.2f}",
     }, na_rep="-")
     stretch(st.dataframe, styled, hide_index=True)
 
@@ -1145,17 +1150,20 @@ def render_gex(
     ]
     if frames:
         st.download_button(
-            "Baixar GEX por strike (CSV)",
+            "Baixar GEX/DEX por strike (CSV)",
             data=pd.concat(frames, ignore_index=True).to_csv(index=False).encode("utf-8"),
             file_name=f"gex_{datetime.now(TIMEZONE_NY):%Y%m%d_%H%M}.csv",
             mime="text/csv",
         )
 
     st.caption(
-        f"GEX = Σ sinal × Gamma(BSM) × {weight_label} × S² × 0,01 × 100 (calls +, puts −). "
-        "Net GEX = Call GEX − Put GEX. CW/PW = strike de maior GEX de calls / de maior GEX (em módulo) de puts; "
-        "ZG = spot em que o GEX líquido muda de sinal. Vencimentos já encerrados (após 16:00 ET) são ignorados. "
-        "É um proxy: não mede o posicionamento real dos dealers, e os dados do Yahoo têm atraso."
+        f"GEX = sinal × φ(d1)/(S·σ·√T) × S² × k, com k = {weight_label} × 100 / 1e6 (calls +, puts −), em US$ milhões. "
+        "DEX = delta × S × k (delta de call = N(d1); de put = N(d1) − 1). Net = Calls + Puts (com sinal). "
+        "CW/PW = strike de maior GEX de calls / menor GEX de puts; Flip = primeiro cruzamento de sinal do GEX por strike; "
+        "ZG = spot em que o GEX total, recalculado para spots hipotéticos, cruza zero. "
+        "Filtros: OI ≥ 50, peso > 0, IV > 5% (IV zerada é recalculada pelo último preço), T = dte/365 (mín. 0,001). "
+        "Vencimentos já encerrados (após 16:00 ET) são ignorados. Com o mercado fechado o volume é zero: "
+        "use a ponderação Open Interest. É um proxy: não mede o posicionamento real dos dealers, e os dados do Yahoo têm atraso."
     )
 
 
