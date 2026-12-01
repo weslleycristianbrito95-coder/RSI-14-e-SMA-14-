@@ -1018,13 +1018,20 @@ def _fmt_level(v: float) -> str:
     return f"{v:,.2f}" if np.isfinite(v) else "-"
 
 
+def _gex_difference(call_gex, put_gex):
+    """Diferença líquida por strike: GEX Call - magnitude do GEX Put."""
+    return call_gex - np.abs(put_gex)
+
+
 def build_gex_figure(results: Dict[str, dict], ncols: int = 2) -> go.Figure:
     items = [(s, r) for s, r in results.items() if not r["by_strike"].empty]
     nrows = int(np.ceil(len(items) / ncols))
 
     def title(sym: str, r: dict) -> str:
+        net = float(r["call_gex"]) - abs(float(r["put_gex"]))
         return (
-            f"<b>{sym}</b> · Spot {r['spot']:,.2f} · CW {_fmt_level(r['call_wall'])} · "
+            f"<b>{sym}</b> · Spot {r['spot']:,.2f} · "
+            f"GEX Líquido {net / 1e6:+,.1f} M · CW {_fmt_level(r['call_wall'])} · "
             f"PW {_fmt_level(r['put_wall'])} · ZG {_fmt_level(r['zero_gamma'])}"
         )
 
@@ -1035,16 +1042,25 @@ def build_gex_figure(results: Dict[str, dict], ncols: int = 2) -> go.Figure:
     )
     for i, (sym, r) in enumerate(items):
         row, col = i // ncols + 1, i % ncols + 1
-        bs = r["by_strike"]
+        bs = r["by_strike"].copy()
         strikes = bs.index.to_numpy(dtype=float)
         width = float(np.median(np.diff(strikes))) * 0.8 if len(strikes) > 1 else 1.0
 
+        # Um único valor por strike: Calls menos o módulo de Puts.
+        net_by_strike = _gex_difference(bs["call"], bs["put"]) / 1e6
+        colors = [UP if value >= 0 else DOWN for value in net_by_strike]
         fig.add_trace(go.Bar(
-            x=strikes, y=bs["call"] / 1e6, width=width, marker_color=UP, name="Calls",
-            hovertemplate="Strike %{x:,.2f}<br>Calls %{y:,.1f} M<extra></extra>"), row=row, col=col)
-        fig.add_trace(go.Bar(
-            x=strikes, y=bs["put"] / 1e6, width=width, marker_color=DOWN, name="Puts",
-            hovertemplate="Strike %{x:,.2f}<br>Puts %{y:,.1f} M<extra></extra>"), row=row, col=col)
+            x=strikes, y=net_by_strike, width=width,
+            marker_color=colors, name="GEX Líquido",
+            customdata=np.column_stack([bs["call"].to_numpy() / 1e6,
+                                        np.abs(bs["put"].to_numpy()) / 1e6]),
+            hovertemplate=(
+                "Strike %{x:,.2f}<br>"
+                "GEX Call %{customdata[0]:+,.1f} M<br>"
+                "GEX Put (módulo) %{customdata[1]:,.1f} M<br>"
+                "Diferença (Call − Put) %{y:+,.1f} M<extra></extra>"
+            ),
+        ), row=row, col=col)
 
         marks = (
             (r["spot"], "#ffffff", "dash", "Spot"),
@@ -1061,8 +1077,9 @@ def build_gex_figure(results: Dict[str, dict], ncols: int = 2) -> go.Figure:
                 )
         fig.update_xaxes(tickfont=dict(size=10), showgrid=False, row=row, col=col)
         fig.update_yaxes(
-            title_text="GEX (US$ M / 1%)" if col == 1 else None,
-            tickfont=dict(size=10), gridcolor="rgba(255,255,255,0.06)", row=row, col=col,
+            title_text="GEX líquido (Call − Put) · US$ M / 1%" if col == 1 else None,
+            tickfont=dict(size=10), gridcolor="rgba(255,255,255,0.06)",
+            zeroline=True, zerolinecolor="rgba(255,255,255,0.35)", row=row, col=col,
         )
 
     fig.update_layout(
@@ -1101,15 +1118,14 @@ def render_gex(
         if r["error"] and r["by_strike"].empty:
             continue
         exps = r["expirations"]
+        net_gex = float(r["call_gex"]) - abs(float(r["put_gex"]))
         rows.append({
             "Ativo": sym,
             "Spot": spot,
             "Vencimentos": exps[0] if len(exps) == 1 else f"{exps[0]} → {exps[-1]}",
             "Contratos": r["n_contracts"],
-            "Call GEX ($M)": r["call_gex"] / 1e6,
-            "Put GEX ($M)": r["put_gex"] / 1e6,
-            "Net GEX ($M)": r["net_gex"] / 1e6,
-            "Regime": gex.gex_regime(r["net_gex"]),
+            "GEX Diferença (Call − Put) ($M)": net_gex / 1e6,
+            "Regime": gex.gex_regime(net_gex),
             "Call Wall": r["call_wall"],
             "Put Wall": r["put_wall"],
             "Zero Gamma": zg,
@@ -1139,10 +1155,17 @@ def render_gex(
     if errors:
         st.caption("Avisos: " + " | ".join(errors))
 
-    frames = [
-        r["by_strike"].reset_index().assign(ticker=sym)
-        for sym, r in results.items() if not r["by_strike"].empty
-    ]
+    frames = []
+    for sym, r in results.items():
+        if r["by_strike"].empty:
+            continue
+        bs = r["by_strike"]
+        export = pd.DataFrame({
+            "Strike": bs.index.to_numpy(),
+            "GEX Diferença (Call − Put)": _gex_difference(bs["call"], bs["put"]).to_numpy(),
+            "ticker": sym,
+        })
+        frames.append(export)
     if frames:
         st.download_button(
             "Baixar GEX por strike (CSV)",
@@ -1152,8 +1175,10 @@ def render_gex(
         )
 
     st.caption(
-        f"GEX = Σ sinal × Gamma(BSM) × {weight_label} × S² × 0,01 × 100 (calls +, puts −). "
-        "Net GEX = Call GEX − Put GEX. CW/PW = strike de maior GEX de calls / de maior GEX (em módulo) de puts; "
+        f"GEX = Σ sinal × Gamma(BSM) × {weight_label} × S² × 0,01 × 100. "
+        "Em cada strike e no agregado, GEX Diferença = GEX Call − |GEX Put|; "
+        "o gráfico mostra somente essa diferença líquida (positiva ou negativa). "
+        "CW/PW = strike de maior GEX de calls / de maior GEX (em módulo) de puts; "
         "ZG = spot em que o GEX líquido muda de sinal. Vencimentos já encerrados (após 16:00 ET) são ignorados. "
         "É um proxy: não mede o posicionamento real dos dealers, e os dados do Yahoo têm atraso."
     )
