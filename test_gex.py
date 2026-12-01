@@ -20,7 +20,7 @@ def test_bs_gamma_matches_py_vollib():
     from py_vollib.black_scholes_merton.greeks.analytical import gamma as v
 
     for S, K, T, sigma, q in [(600, 600, 1 / 365, 0.2, 0.0), (590, 610, 5 / 365, 0.25, 0.01), (100, 90, 0.5, 0.3, 0.02)]:
-        assert float(gex.bs_gamma(S, K, T, 0.04, q, sigma)) == pytest.approx(v("c", S, K, T, 0.04, q, sigma), rel=1e-9)
+        assert float(gex.bs_gamma(S, K, T, 0.04, q, sigma)) == pytest.approx(v("c", S, K, T, 0.04, sigma, q), rel=1e-9)
 
 
 def test_bs_gamma_invalid_inputs_are_zero():
