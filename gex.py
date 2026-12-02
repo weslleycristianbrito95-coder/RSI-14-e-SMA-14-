@@ -1,12 +1,13 @@
 """
 gex.py — GEX / DEX a partir da cadeia pública de opções (yfinance).
 
-Método do dashboard de opções (gex_engine_v4), com peso Volume × Open Interest:
-  T      = max(dte/365, 0.001)           (dte em dias inteiros)
+Cálculo do GEX usando:
+  T      = max(dte/365, 0.001)                  (dte em dias inteiros)
   d1     = [ln(S/K) + (r + σ²/2)T] / (σ√T)
-  k      = peso × 100 / 1e6              (peso = Volume × OI por padrão; unidade: US$ milhões)
-  GEX    = sinal × φ(d1)/(S σ √T) × S² × k          (calls +, puts −)
-  DEX    = delta × S × k                  (delta call = N(d1); put = N(d1) − 1)
+  gamma  = φ(d1) / (S σ √T)
+  GEX    = sinal × gamma × oi × volume × 100 × 0.01   (calls +, puts −)
+  DEX    = delta × S × k                        (delta call = N(d1); put = N(d1) − 1)
+
 Filtros: OI >= min_oi, peso > 0, IV > 5%, strikes dentro de ±window_pct do spot, dte <= 120.
 IV < 5% (comum fora do pregão) é recalculada pelo último preço negociado.
 Walls: maior GEX de calls / menor (mais negativo) GEX de puts.
@@ -33,6 +34,7 @@ log = logging.getLogger(__name__)
 NY_TZ = "America/New_York"
 MARKET_CLOSE_HHMM = "16:00"
 CONTRACT_MULTIPLIER = 100
+GEX_SCALE_FACTOR = 0.01
 DEFAULT_RATE = 0.05              # risk_free do engine
 DEFAULT_WINDOW_PCT = 0.10        # strike_range do engine
 DEFAULT_MIN_OI = 50              # min_oi do engine
@@ -45,11 +47,11 @@ WEIGHT_OI = "open_interest"
 WEIGHT_VOL_OI = "vol_oi"         # Volume x Open Interest (padrão)
 
 RAW_COLUMNS = ["expiration", "type", "strike", "iv", "volume", "open_interest", "last_price", "dte"]
-OUT_COLUMNS = RAW_COLUMNS + ["weight", "T", "sign", "gex", "dex"]
+OUT_COLUMNS = RAW_COLUMNS + ["weight", "T", "sign", "gamma", "gex", "dex"]
 
 
 # ---------------------------------------------------------------------------
-# Black-Scholes (igual ao engine)
+# Black-Scholes
 # ---------------------------------------------------------------------------
 def _bs_px(S, K, T, r, sig, call):
     sq = np.sqrt(T)
@@ -77,20 +79,27 @@ def _iv_from_price(S, K, T, r, px, call):
 
 
 def _greeks(df: pd.DataFrame, S, r: float) -> Dict[str, np.ndarray]:
-    """GEX e DEX por contrato (US$ milhões). `S` pode ser escalar ou array alinhado ao df."""
+    """Calcula gamma, GEX (gamma * oi * volume * 100 * 0.01) e DEX por contrato."""
     T = df["T"].to_numpy(float)
     sig = df["iv"].to_numpy(float)
     K = df["strike"].to_numpy(float)
+    oi = df["open_interest"].to_numpy(float)
+    vol = df["volume"].to_numpy(float)
     call = (df["type"] == "call").to_numpy()
     sgn = np.where(call, 1.0, -1.0)
-    k = df["weight"].to_numpy(float) * CONTRACT_MULTIPLIER / 1e6
+
     sq = np.sqrt(T)
     d1 = (np.log(S / K) + (r + 0.5 * sig**2) * T) / (sig * sq)
-    pdf = norm.pdf(d1)
+    gamma = norm.pdf(d1) / (S * sig * sq)
     delta = np.where(call, norm.cdf(d1), norm.cdf(d1) - 1.0)
+
+    k = df["weight"].to_numpy(float) * CONTRACT_MULTIPLIER / 1e6
+    gex = sgn * gamma * oi * vol * CONTRACT_MULTIPLIER * GEX_SCALE_FACTOR
+
     return {
+        "gamma": gamma,
         "delta": delta,
-        "gex": sgn * pdf / (S * sig * sq) * S**2 * k,
+        "gex": gex,
         "dex": delta * S * k,
     }
 
@@ -106,7 +115,7 @@ def compute_gex_frame(
     window_pct: float = DEFAULT_WINDOW_PCT,
     min_oi: int = DEFAULT_MIN_OI,
 ) -> pd.DataFrame:
-    """Filtra a cadeia e calcula GEX/DEX por contrato. `raw` precisa das colunas RAW_COLUMNS."""
+    """Filtra a cadeia e calcula gamma, GEX e DEX por contrato. `raw` precisa das colunas RAW_COLUMNS."""
     empty = pd.DataFrame(columns=OUT_COLUMNS)
     if raw is None or raw.empty or not np.isfinite(spot) or spot <= 0:
         return empty
@@ -132,7 +141,7 @@ def compute_gex_frame(
     iv = df["iv"].to_numpy(float)
     lp = df["last_price"].to_numpy(float)
 
-    # IV zerada/ínfima: recalcula pelo último preço negociado (como no engine)
+    # IV zerada/ínfima: recalcula pelo último preço negociado
     miss = iv < IV_MIN
     if miss.any():
         est = _iv_from_price(spot, df["strike"].to_numpy(float), df["T"].to_numpy(float), r, lp, is_call)
@@ -146,7 +155,7 @@ def compute_gex_frame(
 
     df["sign"] = np.where(df["type"] == "call", 1.0, -1.0)
     g = _greeks(df, spot, r)
-    df["gex"], df["dex"] = g["gex"], g["dex"]
+    df["gamma"], df["gex"], df["dex"] = g["gamma"], g["gex"], g["dex"]
     return df
 
 
@@ -165,7 +174,7 @@ def zero_gamma_level(df: pd.DataFrame, spot: float, r: float = DEFAULT_RATE) -> 
 
 
 def summarize_gex(df: pd.DataFrame, spot: float, r: float = DEFAULT_RATE) -> Dict[str, Any]:
-    """Agrega por strike e extrai totais, walls, gamma flip e zero gamma (US$ milhões)."""
+    """Agrega por strike e extrai totais, walls, gamma flip e zero gamma."""
     out: Dict[str, Any] = {
         "gex_total": 0.0, "net_gex": 0.0, "call_gex": 0.0, "put_gex": 0.0,
         "net_dex": 0.0, "call_dex": 0.0, "put_dex": 0.0,
