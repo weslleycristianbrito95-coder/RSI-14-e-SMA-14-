@@ -6,7 +6,7 @@ Cálculo do GEX usando:
   d1     = [ln(S/K) + (r + σ²/2)T] / (σ√T)
   gamma  = φ(d1) / (S σ √T)
   GEX    = sinal × gamma × oi × volume × 100 × 0.01   (calls +, puts −)
-  DEX    = delta × S × k                        (delta call = N(d1); put = N(d1) − 1)
+  DEX    = delta × oi × volume × 100            (alinhado à planilha quando vol e oi > 0)
 
 Filtros: OI >= min_oi, peso > 0, IV > 5%, strikes dentro de ±window_pct do spot, dte <= 120.
 IV < 5% (comum fora do pregão) é recalculada pelo último preço negociado.
@@ -79,12 +79,13 @@ def _iv_from_price(S, K, T, r, px, call):
 
 
 def _greeks(df: pd.DataFrame, S, r: float) -> Dict[str, np.ndarray]:
-    """Calcula gamma, GEX (gamma * oi * volume * 100 * 0.01) e DEX por contrato."""
+    """Calcula gamma, GEX e DEX por contrato."""
     T = df["T"].to_numpy(float)
     sig = df["iv"].to_numpy(float)
     K = df["strike"].to_numpy(float)
     oi = df["open_interest"].to_numpy(float)
     vol = df["volume"].to_numpy(float)
+    w = df["weight"].to_numpy(float)
     call = (df["type"] == "call").to_numpy()
     sgn = np.where(call, 1.0, -1.0)
 
@@ -93,14 +94,17 @@ def _greeks(df: pd.DataFrame, S, r: float) -> Dict[str, np.ndarray]:
     gamma = norm.pdf(d1) / (S * sig * sq)
     delta = np.where(call, norm.cdf(d1), norm.cdf(d1) - 1.0)
 
-    k = df["weight"].to_numpy(float) * CONTRACT_MULTIPLIER / 1e6
+    # GEX: ajuste aqui caso você confirme a fórmula exata das colunas call/put da planilha
     gex = sgn * gamma * oi * vol * CONTRACT_MULTIPLIER * GEX_SCALE_FACTOR
+
+    # DEX da planilha: OI * Volume * Delta * 100 (fallback para weight * Delta * 100 se weight != oi*vol)
+    dex = delta * w * CONTRACT_MULTIPLIER
 
     return {
         "gamma": gamma,
         "delta": delta,
         "gex": gex,
-        "dex": delta * S * k,
+        "dex": dex,
     }
 
 
@@ -228,18 +232,27 @@ def gex_regime(total: float) -> str:
 # ---------------------------------------------------------------------------
 # Coleta (yfinance)
 # ---------------------------------------------------------------------------
-def get_spot(tk) -> float:
-    try:
-        p = tk.fast_info["last_price"]
-        if p is not None and np.isfinite(p) and p > 0:
-            return float(p)
-    except Exception:
-        pass
-    hist = tk.history(period="5d", interval="1d")
-    closes = hist["Close"].dropna() if not hist.empty else pd.Series(dtype=float)
-    if closes.empty:
-        raise ValueError("sem preço spot")
-    return float(closes.iloc[-1])
+def get_spot(tk, prepost: bool = True) -> float:
+    """Busca o preço mais recente evitando ficar preso no fechamento diário anterior."""
+    for key in ("last_price", "regularMarketPrice"):
+        try:
+            p = tk.fast_info.get(key)
+            if p is not None and np.isfinite(p) and float(p) > 0:
+                return float(p)
+        except Exception:
+            pass
+
+    for period, interval in (("1d", "1m"), ("5d", "5m"), ("5d", "1d")):
+        try:
+            hist = tk.history(period=period, interval=interval, prepost=prepost)
+            if hist is not None and not hist.empty and "Close" in hist:
+                closes = pd.to_numeric(hist["Close"], errors="coerce").dropna()
+                if not closes.empty and float(closes.iloc[-1]) > 0:
+                    return float(closes.iloc[-1])
+        except Exception:
+            continue
+
+    raise ValueError("sem preço spot")
 
 
 def _expiry_close(exp: str) -> pd.Timestamp:
@@ -298,16 +311,22 @@ def calculate_asset_gex(
     window_pct: float = DEFAULT_WINDOW_PCT,
     min_oi: int = DEFAULT_MIN_OI,
     now: Optional[pd.Timestamp] = None,
+    spot_override: Optional[float] = None,
+    prepost: bool = True,
 ) -> Dict[str, Any]:
     """Pipeline completo para um ativo. Retorna um dict simples (seguro p/ cache)."""
     import yfinance as yf
 
     now = now or pd.Timestamp.now(tz=NY_TZ)
-    try:
-        tk = yf.Ticker(symbol)
-        spot = get_spot(tk)
-    except Exception as exc:
-        return _empty_result(symbol, f"spot indisponível: {exc}")
+    tk = yf.Ticker(symbol)
+
+    if spot_override is not None and np.isfinite(spot_override) and spot_override > 0:
+        spot = float(spot_override)
+    else:
+        try:
+            spot = get_spot(tk, prepost=prepost)
+        except Exception as exc:
+            return _empty_result(symbol, f"spot indisponível: {exc}")
 
     try:
         options = tk.options
