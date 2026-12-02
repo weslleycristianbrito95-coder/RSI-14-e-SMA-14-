@@ -1,9 +1,14 @@
-import html
-import threading
-from concurrent.futures import ThreadPoolExecutor
+"""
+Viés Macro 15M — RSI vs SMA, Risk Sentiment Score (RSS) e GEX intradiário.
+
+Abas:
+  1. Viés Macro 15M : RSI(14) vs SMA(20) em 15m, EMA8 30m, VWAP RTH 1m, Z-Scores, RSS_t.
+  2. GEX            : Gamma Exposure por volume/OI (Call Wall, Put Wall, Zero Gamma).
+
+Executar:  streamlit run app.py
+"""
 from datetime import datetime, time
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
@@ -13,8 +18,10 @@ import pytz
 import streamlit as st
 import yfinance as yf
 
+import gex
+
 st.set_page_config(
-    page_title="Viés Macro 15M — RSI vs SMA",
+    page_title="Viés Macro 15M — RSI vs SMA + GEX",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -82,12 +89,18 @@ DEFAULT_RSS_WEIGHTS: Dict[str, float] = {
     "XLF": 1.25,
 }
 
+# Universo do painel GEX (precisam ter cadeia de opções no Yahoo)
+GEX_UNIVERSE = ["QQQ", "SPY", "^NDX", "^SPX", "IWM", "DIA", "NVDA", "TSLA", "AAPL", "MSFT", "AMZN"]
+GEX_DEFAULT = ["QQQ", "SPY", "^NDX", "^SPX"]
+
 RSI_PERIOD = 14
 RSI_MA_PERIOD = 20
 EMA_30M_PERIOD = 8
 Z_WINDOW = 20
 RTH_OPEN_ET = time(9, 30)
 RTH_CLOSE_ET = time(16, 0)
+MACRO_REFRESH_S = 30
+GEX_REFRESH_S = 60
 
 TIMEZONE_BRT = pytz.timezone("America/Sao_Paulo")
 TIMEZONE_NY = pytz.timezone("America/New_York")
@@ -111,6 +124,45 @@ def _style_map(styler, func, subset):
     """Compatível com pandas >= 2.1 (Styler.map) e antigos (Styler.applymap)."""
     fn = getattr(styler, "map", None) or styler.applymap
     return fn(func, subset=subset)
+
+
+# ----------------------------------------------------------------------------
+# Estilos de tabela (compartilhados entre as abas)
+# ----------------------------------------------------------------------------
+def hl_status(v):
+    if v in ("ACIMA DA MÉDIA", "ACIMA"):
+        return f"background-color: rgba(16,185,129,0.25); color: {UP}; font-weight: bold;"
+    if v in ("ABAIXO DA MÉDIA", "ABAIXO"):
+        return f"background-color: rgba(239,68,68,0.25); color: {DOWN}; font-weight: bold;"
+    return ""
+
+
+def hl_sign(v):
+    if pd.isna(v):
+        return ""
+    if v > 0:
+        return f"color: {UP}; font-weight: bold;"
+    if v < 0:
+        return f"color: {DOWN}; font-weight: bold;"
+    return ""
+
+
+def hl_event(v):
+    if "CIMA" in v:
+        return f"color: {UP}; font-weight: bold;"
+    if "BAIXO" in v:
+        return f"color: {DOWN}; font-weight: bold;"
+    return "color: #888888;"
+
+
+def hl_z(v):
+    if pd.isna(v):
+        return ""
+    if v > 1.5:
+        return f"background-color: rgba(16,185,129,0.2); color: {UP}; font-weight: bold;"
+    if v < -1.5:
+        return f"background-color: rgba(239,68,68,0.2); color: {DOWN}; font-weight: bold;"
+    return ""
 
 
 # ----------------------------------------------------------------------------
@@ -280,7 +332,7 @@ def build_rss_contribution_figure(
 def _is_ny_rth_open(now_ny: pd.Timestamp) -> bool:
     if now_ny.weekday() >= 5:
         return False
-    # CORREÇÃO: o pregão regular termina às 16:00 (última barra de 1m é 15:59).
+    # O pregão regular termina às 16:00 (última barra de 1m é 15:59).
     return RTH_OPEN_ET <= now_ny.time() < RTH_CLOSE_ET
 
 
@@ -316,7 +368,7 @@ def calculate_rth_anchored_vwap(
     if d.empty:
         return np.nan, np.nan
 
-    # CORREÇÃO: exclui a barra rotulada 16:00 (já é após o fechamento regular).
+    # Exclui a barra rotulada 16:00 (já é após o fechamento regular).
     rth_all = d[(d.index.time >= RTH_OPEN_ET) & (d.index.time < RTH_CLOSE_ET)]
     if rth_all.empty:
         return np.nan, np.nan
@@ -372,6 +424,19 @@ def _normalize_tz(df: pd.DataFrame, tz=TIMEZONE_BRT) -> pd.DataFrame:
     return df
 
 
+def _safe_download(tickers: List[str], **kwargs) -> pd.DataFrame:
+    """yf.download isolado: a falha de um intervalo (ex.: 1m) não derruba os demais."""
+    if not tickers:
+        return pd.DataFrame()
+    try:
+        return yf.download(
+            tickers=tickers, group_by="ticker", threads=True,
+            progress=False, auto_adjust=False, **kwargs,
+        )
+    except Exception:
+        return pd.DataFrame()
+
+
 @st.cache_data(ttl=25, show_spinner=False)
 def fetch_and_process_data(
     tickers: Tuple[str, ...],
@@ -381,29 +446,13 @@ def fetch_and_process_data(
     closed_only: bool,
 ) -> Dict[str, pd.DataFrame]:
     vwap_tickers = [t for t in tickers if t in VWAP_ELIGIBLE_TICKERS]
-    try:
-        raw_daily = yf.download(
-            tickers=list(tickers), period="60d", interval="1d",
-            group_by="ticker", threads=True, progress=False, auto_adjust=False,
-        )
-        raw_intraday_15m = yf.download(
-            tickers=list(tickers), period="10d", interval="15m",
-            group_by="ticker", prepost=include_extended, threads=True, progress=False, auto_adjust=False,
-        )
-        raw_intraday_30m = yf.download(
-            tickers=list(tickers), period="10d", interval="30m",
-            group_by="ticker", prepost=include_extended, threads=True, progress=False, auto_adjust=False,
-        )
-        raw_intraday_1m = (
-            yf.download(
-                tickers=vwap_tickers, period="2d", interval="1m",
-                group_by="ticker", prepost=False, threads=True, progress=False, auto_adjust=False,
-            )
-            if vwap_tickers
-            else pd.DataFrame()
-        )
-    except Exception as exc:
-        raise RuntimeError("Falha ao baixar dados do Yahoo Finance") from exc
+    raw_daily = _safe_download(list(tickers), period="60d", interval="1d")
+    raw_intraday_15m = _safe_download(list(tickers), period="10d", interval="15m", prepost=include_extended)
+    raw_intraday_30m = _safe_download(list(tickers), period="10d", interval="30m", prepost=include_extended)
+    raw_intraday_1m = _safe_download(vwap_tickers, period="2d", interval="1m", prepost=False)
+
+    if raw_intraday_15m.empty:
+        raise RuntimeError("Falha ao baixar dados do Yahoo Finance")
 
     processed: Dict[str, pd.DataFrame] = {}
     now_brt = pd.Timestamp.now(tz=TIMEZONE_BRT)
@@ -423,9 +472,9 @@ def fetch_and_process_data(
                 if len(pct_live.dropna()) >= 1:
                     daily_change_pct = float(pct_live.dropna().iloc[-1])
 
-                # CORREÇÃO: a data da barra diária é tratada como data de calendário,
-                # sem converter um índice naive de UTC para NY (o que deslocava a barra
-                # para o dia anterior e deixava o pregão parcial de hoje entrar no Z-Score).
+                # A data da barra diária é tratada como data de calendário, sem converter
+                # um índice naive de UTC para NY (o que deslocava a barra para o dia anterior
+                # e deixava o pregão parcial de hoje entrar no Z-Score).
                 df_z = df_d
                 if closed_only:
                     idx = df_d.index
@@ -641,7 +690,7 @@ def render_summary_panel(
 
 
 # ----------------------------------------------------------------------------
-# Gráficos
+# Gráficos RSI
 # ----------------------------------------------------------------------------
 def fmt_price(ticker: str, price: float) -> str:
     if pd.isna(price):
@@ -759,429 +808,7 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
 
 
 # ----------------------------------------------------------------------------
-# GEX 0DTE (Yahoo Finance + Black-Scholes)
-# ----------------------------------------------------------------------------
-# yf = ticker no Yahoo; roots = prefixos OCC aceitos para 0DTE (SPXW e NDXP liquidam no fechamento, PM-settled)
-GEX_ASSETS: Dict[str, Dict[str, object]] = {
-    "SPX": {"yf": "^SPX", "roots": {"SPXW"}},
-    "SPY": {"yf": "SPY", "roots": {"SPY"}},
-    "NDX": {"yf": "^NDX", "roots": {"NDXP"}},
-    "QQQ": {"yf": "QQQ", "roots": {"QQQ"}},
-}
-GEX_CONTRACT_MULTIPLIER = 100
-# HIPÓTESES do modelo (o Yahoo não fornece gamma): ajuste se tiver valores melhores.
-GEX_RISK_FREE = 0.04        # taxa livre de risco anual (efeito desprezível em 0DTE)
-GEX_DIV_YIELD = 0.0         # dividend yield contínuo
-GEX_MIN_T_MINUTES = 15      # piso de tempo até o fechamento (evita gamma explosivo perto das 16:00)
-GEX_MIN_IV = 0.01           # IVs abaixo de 1% são tratadas como lixo do Yahoo e ignoradas
-GEX_HISTORY_BUCKET_MIN = 5  # tamanho do bloco de tempo do GEX acumulado do dia
-GEX_HISTORY_FILE = Path(__file__).with_name("gex_0dte_historico.csv")
-GEX_HISTORY_COLS = ["Data_NY", "Bucket_NY", "Ativo", "Spot", "Call_GEX", "Put_GEX", "Net_GEX", "Contratos"]
-
-
-def bs_gamma(spot: float, strike: np.ndarray, iv: np.ndarray, t: float, r: float, q: float) -> np.ndarray:
-    """Gamma de Black-Scholes-Merton (igual para call e put)."""
-    sqrt_t = np.sqrt(t)
-    d1 = (np.log(spot / strike) + (r - q + 0.5 * iv**2) * t) / (iv * sqrt_t)
-    pdf = np.exp(-0.5 * d1**2) / np.sqrt(2.0 * np.pi)
-    return np.exp(-q * t) * pdf / (spot * iv * sqrt_t)
-
-
-def _empty_profile() -> pd.DataFrame:
-    return pd.DataFrame(columns=["Strike", "Call_GEX", "Put_GEX", "Net_GEX"])
-
-
-def compute_gex_0dte(
-    ativo: str,
-    spot: float,
-    calls: Optional[pd.DataFrame],
-    puts: Optional[pd.DataFrame],
-    today_occ: str,
-    now_ny: pd.Timestamp,
-) -> Dict[str, object]:
-    """Call/Put/Net GEX das opções que vencem hoje, a partir da cadeia do Yahoo Finance.
-    gamma = Black-Scholes com a IV do Yahoo; GEX = gamma * OI * volume * 100 * spot^2 * 0,01
-    (calls somam, puts subtraem).
-    """
-    roots = GEX_ASSETS[ativo]["roots"]
-    cols = ["contractSymbol", "strike", "volume", "openInterest", "impliedVolatility"]
-    frames = []
-    for tipo, df in (("C", calls), ("P", puts)):
-        if df is not None and not df.empty:
-            d0 = df.reindex(columns=cols).copy()
-            d0["tipo"] = tipo
-            frames.append(d0)
-    d = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=cols + ["tipo"])
-
-    if not d.empty:
-        sym = d["contractSymbol"].astype(str)
-        # Formato OCC: ROOT + YYMMDD + C/P + strike*1000 (8 dígitos)
-        d = d[sym.str[:-15].isin(roots) & (sym.str[-15:-9] == today_occ)].copy()
-    for c in ("strike", "volume", "openInterest", "impliedVolatility"):
-        d[c] = pd.to_numeric(d[c], errors="coerce")
-    d = d.dropna(subset=["strike"])
-    d[["volume", "openInterest", "impliedVolatility"]] = d[["volume", "openInterest", "impliedVolatility"]].fillna(0.0)
-    d = d[
-        (d["strike"] > 0) & (d["volume"] > 0) & (d["openInterest"] > 0) & (d["impliedVolatility"] >= GEX_MIN_IV)
-    ].copy()
-
-    call_gex = put_gex = 0.0
-    profile = _empty_profile()
-    call_wall = put_wall = None
-    if not d.empty:
-        close = now_ny.normalize() + pd.Timedelta(hours=16)
-        secs = max((close - now_ny).total_seconds(), GEX_MIN_T_MINUTES * 60.0)
-        t = secs / (365.0 * 24.0 * 3600.0)
-
-        gamma = bs_gamma(
-            spot, d["strike"].to_numpy(float), d["impliedVolatility"].to_numpy(float),
-            t, GEX_RISK_FREE, GEX_DIV_YIELD,
-        )
-        gex = gamma * d["openInterest"].to_numpy(float) * d["volume"].to_numpy(float) \
-            * GEX_CONTRACT_MULTIPLIER * spot**2 * 0.01
-        d["signed"] = np.where(d["tipo"] == "C", gex, -gex)
-        d = d[np.isfinite(d["signed"])]
-
-        call_gex = float(d.loc[d["tipo"] == "C", "signed"].sum())
-        put_gex = float(d.loc[d["tipo"] == "P", "signed"].sum())
-        piv = d.pivot_table(index="strike", columns="tipo", values="signed", aggfunc="sum", fill_value=0.0)
-        piv = piv.reindex(columns=["C", "P"], fill_value=0.0).sort_index()
-        profile = pd.DataFrame({
-            "Strike": piv.index.to_numpy(float),
-            "Call_GEX": piv["C"].to_numpy(float),
-            "Put_GEX": piv["P"].to_numpy(float),
-        })
-        profile["Net_GEX"] = profile["Call_GEX"] + profile["Put_GEX"]
-        if profile["Call_GEX"].max() > 0:
-            call_wall = float(profile.loc[profile["Call_GEX"].idxmax(), "Strike"])
-        if profile["Put_GEX"].min() < 0:
-            put_wall = float(profile.loc[profile["Put_GEX"].idxmin(), "Strike"])
-
-    return {
-        "Ativo": ativo, "Spot": float(spot),
-        "Call_GEX": call_gex, "Put_GEX": put_gex, "Net_GEX": call_gex + put_gex,
-        "Call_Wall": call_wall, "Put_Wall": put_wall,
-        "Contratos": int(len(d)), "Data_NY": today_occ, "Perfil": profile,
-    }
-
-
-def _yf_spot(tk: "yf.Ticker") -> float:
-    try:
-        last = tk.fast_info["last_price"]
-        if last is not None and np.isfinite(last) and last > 0:
-            return float(last)
-    except Exception:
-        pass
-    hist = tk.history(period="1d", interval="1m")
-    return float(hist["Close"].dropna().iloc[-1])
-
-
-def _fetch_gex_one(ativo: str, now_ny: pd.Timestamp) -> Dict[str, object]:
-    today_iso, today_occ = now_ny.strftime("%Y-%m-%d"), now_ny.strftime("%y%m%d")
-    tk = yf.Ticker(str(GEX_ASSETS[ativo]["yf"]))
-    spot = _yf_spot(tk)
-    if today_iso not in tuple(tk.options or ()):
-        return compute_gex_0dte(ativo, spot, None, None, today_occ, now_ny)
-    chain = tk.option_chain(today_iso)
-    return compute_gex_0dte(ativo, spot, chain.calls, chain.puts, today_occ, now_ny)
-
-
-# --- Histórico do dia (GEX acumulado ao longo do tempo) ---------------------
-def _load_gex_history() -> pd.DataFrame:
-    try:
-        df = pd.read_csv(GEX_HISTORY_FILE, dtype={"Data_NY": str, "Bucket_NY": str, "Ativo": str})
-        return df.reindex(columns=GEX_HISTORY_COLS)
-    except Exception:
-        return pd.DataFrame(columns=GEX_HISTORY_COLS)
-
-
-@st.cache_resource(show_spinner=False)
-def _gex_history_store() -> Dict[str, object]:
-    return {"lock": threading.Lock(), "df": _load_gex_history()}
-
-
-def record_gex_snapshot(rows: List[Dict[str, object]], now_ny: pd.Timestamp) -> None:
-    """Guarda o Net GEX atual de cada ativo no bloco de GEX_HISTORY_BUCKET_MIN minutos corrente
-    (o último snapshot do bloco prevalece). Só grava durante o pregão regular (09:30-16:00 ET)."""
-    if not _is_ny_rth_open(now_ny):
-        return
-    today = now_ny.strftime("%y%m%d")
-    bucket = now_ny.floor(f"{GEX_HISTORY_BUCKET_MIN}min").strftime("%H:%M")
-    store = _gex_history_store()
-    with store["lock"]:
-        df = store["df"]
-        for r in rows:
-            if int(r["Contratos"]) == 0:
-                continue
-            new = {
-                "Data_NY": today, "Bucket_NY": bucket, "Ativo": r["Ativo"], "Spot": r["Spot"],
-                "Call_GEX": r["Call_GEX"], "Put_GEX": r["Put_GEX"], "Net_GEX": r["Net_GEX"],
-                "Contratos": r["Contratos"],
-            }
-            mask = (df["Data_NY"] == today) & (df["Bucket_NY"] == bucket) & (df["Ativo"] == r["Ativo"])
-            if mask.any():
-                for k, v in new.items():
-                    df.loc[mask, k] = v
-            else:
-                df = pd.concat([df, pd.DataFrame([new])], ignore_index=True)
-        keep_days = sorted(df["Data_NY"].dropna().unique())[-10:]
-        df = df[df["Data_NY"].isin(keep_days)].reset_index(drop=True)
-        store["df"] = df
-        try:
-            df.to_csv(GEX_HISTORY_FILE, index=False)
-        except OSError:
-            pass  # sistema de arquivos somente leitura: segue só em memória
-
-
-def gex_history_today(ativo: str, today_occ: str) -> pd.DataFrame:
-    """Snapshots do dia para o ativo, com Cum_Dia = soma corrida do Net GEX ao longo dos blocos."""
-    store = _gex_history_store()
-    with store["lock"]:
-        df = store["df"]
-        d = df[(df["Data_NY"] == today_occ) & (df["Ativo"] == ativo)].sort_values("Bucket_NY").copy()
-    d["Net_GEX"] = pd.to_numeric(d["Net_GEX"], errors="coerce")
-    d["Cum_Dia"] = d["Net_GEX"].cumsum()
-    return d
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def fetch_gex_0dte() -> Tuple[List[Dict[str, object]], Dict[str, str]]:
-    """Baixa os 4 ativos do Yahoo em paralelo e grava o snapshot do dia. Retorna (linhas_ok, {ativo: erro})."""
-    now_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
-    rows: List[Dict[str, object]] = []
-    errors: Dict[str, str] = {}
-    with ThreadPoolExecutor(max_workers=len(GEX_ASSETS)) as pool:
-        futures = {a: pool.submit(_fetch_gex_one, a, now_ny) for a in GEX_ASSETS}
-        for ativo, fut in futures.items():
-            try:
-                rows.append(fut.result())
-            except Exception as exc:
-                errors[ativo] = f"{type(exc).__name__}: {str(exc)[:100]}"
-    try:
-        record_gex_snapshot(rows, now_ny)
-    except Exception:
-        pass
-    return rows, errors
-
-
-def _fmt_gex(v: float) -> str:
-    if v is None or not np.isfinite(v):
-        return "–"
-    sign = "-" if v < 0 else ""
-    a = abs(v)
-    for div, suffix in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
-        if a >= div:
-            return f"{sign}${a / div:.2f}{suffix}"
-    return f"{sign}${a:,.0f}"
-
-
-def _fmt_strike(v: Optional[float]) -> str:
-    if v is None or not np.isfinite(v):
-        return "–"
-    return f"{v:,.2f}".rstrip("0").rstrip(".")
-
-
-def _gex_card(
-    ativo: str, row: Optional[Dict[str, object]], err: Optional[str], cum_day: Optional[float] = None
-) -> str:
-    head = f'<div class="vm-card"><div class="vm-card-title">{ativo} · 0DTE</div>'
-    if row is None:
-        return (
-            head + '<div class="vm-card-sub">Indisponível agora</div>'
-            '<div class="vm-pct" style="color:#888888">–</div>'
-            f'<div class="vm-legend"><span>{html.escape(err or "sem resposta")}</span></div></div>'
-        )
-    if int(row["Contratos"]) == 0:
-        return (
-            head + '<div class="vm-card-sub">Sem opções 0DTE com IV, OI e volume hoje</div>'
-            '<div class="vm-pct" style="color:#888888">–</div></div>'
-        )
-
-    call, put, net = float(row["Call_GEX"]), float(row["Put_GEX"]), float(row["Net_GEX"])
-    total = call + abs(put)
-    pct_call = call / total * 100.0 if total > 0 else 50.0
-    if net > 0:
-        color, badge = UP, "GAMMA POSITIVO"
-    elif net < 0:
-        color, badge = DOWN, "GAMMA NEGATIVO"
-    else:
-        color, badge = AMBER, "NEUTRO"
-
-    if cum_day is not None and np.isfinite(cum_day):
-        cum_color = UP if cum_day > 0 else DOWN if cum_day < 0 else "#888888"
-        cum_txt = _fmt_gex(cum_day)
-    else:
-        cum_color, cum_txt = "#888888", "coletando…"
-
-    return (
-        head
-        + f'<div class="vm-card-sub">Spot {float(row["Spot"]):,.2f} · {int(row["Contratos"])} contratos</div>'
-        f'<div><span class="vm-pct" style="color:{color}">{_fmt_gex(net)}</span>'
-        f'<span class="vm-count">{badge}</span></div>'
-        f'<div class="vm-bar"><div style="width:{pct_call:.1f}%;background:{UP}"></div>'
-        f'<div style="width:{100 - pct_call:.1f}%;background:{DOWN}"></div></div>'
-        f'<div class="vm-legend"><span style="color:{UP}">▲ Call {_fmt_gex(call)}</span>'
-        f'<span style="color:{DOWN}">▼ Put {_fmt_gex(put)}</span></div>'
-        f'<div class="vm-legend" style="margin-top:6px;opacity:1">'
-        f'<span style="color:{UP}">Call Wall {_fmt_strike(row.get("Call_Wall"))}</span>'
-        f'<span style="color:{DOWN}">Put Wall {_fmt_strike(row.get("Put_Wall"))}</span></div>'
-        f'<div class="vm-legend" style="margin-top:6px;opacity:1">'
-        f'<span>Acumulado do dia</span><span style="color:{cum_color}">{cum_txt}</span></div></div>'
-    )
-
-
-def build_gex_profile_figure(ativo: str, row: Dict[str, object], window_pct: float) -> go.Figure:
-    """GEX por strike (Call/Put) com marcações de Spot, Call Wall e Put Wall."""
-    prof: pd.DataFrame = row["Perfil"]
-    spot = float(row["Spot"])
-    call_wall, put_wall = row.get("Call_Wall"), row.get("Put_Wall")
-
-    lo, hi = spot * (1 - window_pct / 100.0), spot * (1 + window_pct / 100.0)
-    for wall in (call_wall, put_wall):
-        if wall is not None:
-            lo, hi = min(lo, wall), max(hi, wall)
-    pad = (hi - lo) * 0.02
-    lo, hi = lo - pad, hi + pad
-    view = prof[(prof["Strike"] >= lo) & (prof["Strike"] <= hi)]
-
-    fig = go.Figure()
-    fig.add_trace(go.Bar(
-        x=view["Strike"], y=view["Call_GEX"], name="Call GEX", marker_color=UP, opacity=0.85,
-        hovertemplate="Strike %{x:,.2f}<br>Call GEX %{y:,.0f}<extra></extra>"))
-    fig.add_trace(go.Bar(
-        x=view["Strike"], y=view["Put_GEX"], name="Put GEX", marker_color=DOWN, opacity=0.85,
-        hovertemplate="Strike %{x:,.2f}<br>Put GEX %{y:,.0f}<extra></extra>"))
-
-    fig.add_vline(x=spot, line_dash="dash", line_width=1.2, line_color="rgba(255,255,255,0.7)",
-                  annotation_text=f"Spot {_fmt_strike(spot)}", annotation_position="top")
-    if call_wall is not None:
-        fig.add_vline(x=call_wall, line_dash="dot", line_width=1.5, line_color=UP,
-                      annotation_text=f"Call Wall {_fmt_strike(call_wall)}", annotation_position="top right",
-                      annotation_font_color=UP)
-    if put_wall is not None:
-        fig.add_vline(x=put_wall, line_dash="dot", line_width=1.5, line_color=DOWN,
-                      annotation_text=f"Put Wall {_fmt_strike(put_wall)}", annotation_position="top left",
-                      annotation_font_color=DOWN)
-
-    fig.update_layout(
-        height=380, template="plotly_dark", barmode="relative",
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(255,255,255,0.02)",
-        margin=dict(l=10, r=10, t=40, b=10), hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-        font=dict(size=11), title=dict(text=f"{ativo} · GEX 0DTE por strike", font=dict(size=13)),
-    )
-    fig.update_xaxes(range=[lo, hi], title_text="Strike", showgrid=False)
-    fig.update_yaxes(title_text="GEX por strike ($)", tickformat=".2s", gridcolor="rgba(255,255,255,0.06)")
-    return fig
-
-
-def build_gex_intraday_figure(ativo: str, hist: pd.DataFrame) -> go.Figure:
-    """Net GEX por bloco de tempo (barras) e GEX acumulado do dia (linha, eixo da direita)."""
-    x = hist["Bucket_NY"].astype(str)
-    colors = [UP if v >= 0 else DOWN for v in hist["Net_GEX"]]
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
-    fig.add_trace(go.Bar(
-        x=x, y=hist["Net_GEX"], name="Net GEX (snapshot do bloco)", marker_color=colors, opacity=0.75,
-        hovertemplate="%{x} ET<br>Net GEX %{y:,.0f}<extra></extra>"), secondary_y=False)
-    fig.add_trace(go.Scatter(
-        x=x, y=hist["Cum_Dia"], name="GEX acumulado do dia", mode="lines+markers",
-        line=dict(color="#60a5fa", width=2.2), marker=dict(size=5),
-        hovertemplate="%{x} ET<br>Acumulado %{y:,.0f}<extra></extra>"), secondary_y=True)
-    fig.update_layout(
-        height=340, template="plotly_dark",
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(255,255,255,0.02)",
-        margin=dict(l=10, r=10, t=40, b=10), hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-        font=dict(size=11),
-        title=dict(text=f"{ativo} · GEX acumulado ao longo do dia", font=dict(size=13)),
-    )
-    fig.update_xaxes(type="category", title_text=f"Horário (ET, blocos de {GEX_HISTORY_BUCKET_MIN} min)",
-                     showgrid=False)
-    fig.update_yaxes(title_text="Net GEX do bloco ($)", tickformat=".2s",
-                     gridcolor="rgba(255,255,255,0.06)", secondary_y=False)
-    fig.update_yaxes(title_text="Acumulado do dia ($)", tickformat=".2s", showgrid=False, secondary_y=True)
-    return fig
-
-
-def render_gex_panel() -> None:
-    st.subheader("GEX 0DTE · SPX · SPY · NDX · QQQ")
-    try:
-        rows, errors = fetch_gex_0dte()
-    except Exception:
-        st.warning("Não foi possível obter os dados do Yahoo Finance agora.")
-        return
-
-    today_occ = datetime.now(TIMEZONE_NY).strftime("%y%m%d")
-    hist = {a: gex_history_today(a, today_occ) for a in GEX_ASSETS}
-    by_asset = {str(r["Ativo"]): r for r in rows}
-
-    cols = st.columns(len(GEX_ASSETS))
-    for col, ativo in zip(cols, GEX_ASSETS):
-        h = hist[ativo]
-        cum = float(h["Cum_Dia"].iloc[-1]) if not h.empty else None
-        col.markdown(_gex_card(ativo, by_asset.get(ativo), errors.get(ativo), cum), unsafe_allow_html=True)
-
-    available = [a for a in GEX_ASSETS if a in by_asset and not by_asset[a]["Perfil"].empty]
-    if available:
-        c_sel, c_win = st.columns([2, 1])
-        with c_sel:
-            sel = st.radio("Ativo do gráfico", available, horizontal=True, key="gex_chart_asset")
-        with c_win:
-            win = st.slider("Janela de strikes (± % do spot)", 1, 10, 3, key="gex_chart_window")
-        stretch(
-            st.plotly_chart,
-            build_gex_profile_figure(sel, by_asset[sel], float(win)),
-            key="chart_gex_profile",
-            config={"displayModeBar": False},
-        )
-        h_sel = hist[sel]
-        if h_sel.empty:
-            st.info(
-                "GEX acumulado do dia: aguardando os primeiros snapshots. Eles só são gravados durante o "
-                "pregão regular (09:30–16:00 ET) e com o app aberto; o Yahoo não fornece histórico de opções."
-            )
-        else:
-            stretch(
-                st.plotly_chart,
-                build_gex_intraday_figure(sel, h_sel),
-                key="chart_gex_intraday",
-                config={"displayModeBar": False},
-            )
-
-    if rows:
-        with st.expander("Detalhe do GEX 0DTE"):
-            df_gex = pd.DataFrame(rows)[
-                ["Ativo", "Spot", "Call_GEX", "Put_GEX", "Net_GEX", "Call_Wall", "Put_Wall", "Contratos", "Data_NY"]
-            ]
-            stretch(
-                st.dataframe,
-                df_gex.style.format({
-                    "Spot": "{:,.2f}",
-                    "Call_GEX": "{:,.0f}",
-                    "Put_GEX": "{:,.0f}",
-                    "Net_GEX": "{:,.0f}",
-                    "Call_Wall": "{:,.2f}",
-                    "Put_Wall": "{:,.2f}",
-                }, na_rep="-"),
-                hide_index=True,
-            )
-
-    st.caption(
-        "Fonte: cadeia de opções do Yahoo Finance (yfinance, com atraso), apenas contratos que vencem hoje "
-        "(data de Nova York). O Yahoo não fornece gamma: ele é calculado por Black-Scholes com a IV do Yahoo "
-        f"(r = {GEX_RISK_FREE:.0%}, q = {GEX_DIV_YIELD:.0%}, tempo mínimo até o fechamento de {GEX_MIN_T_MINUTES} min; "
-        f"IV < {GEX_MIN_IV:.0%} é ignorada). "
-        "GEX = gamma × OI × volume × 100 × spot² × 0,01; calls positivas e puts negativas. "
-        "Call Wall = strike com maior Call GEX; Put Wall = strike com maior |Put GEX|. "
-        f"Acumulado do dia = soma corrida do Net GEX, uma leitura por bloco de {GEX_HISTORY_BUCKET_MIN} min, "
-        "a partir do primeiro snapshot gravado (não é reconstruído para trás). "
-        "Convenção usual de leitura (assume dealers comprados em calls e vendidos em puts, uma hipótese "
-        "de posicionamento e não um dado observado): Net > 0 tende a amortecer movimentos, Net < 0 a amplificá-los."
-    )
-
-
-# ----------------------------------------------------------------------------
-# Dashboard
+# Aba 1 — Dashboard Viés Macro
 # ----------------------------------------------------------------------------
 def render_dashboard(
     rsi_len: int,
@@ -1191,7 +818,6 @@ def render_dashboard(
     candles_chart: int,
     ncols: int,
     rss_weights: Dict[str, float],
-    show_gex: bool = True,
 ) -> None:
     try:
         with st.spinner("Atualizando cotações..."):
@@ -1325,47 +951,12 @@ def render_dashboard(
                     hide_index=True,
                 )
 
-    if show_gex:
-        render_gex_panel()
-
     missing = [label(t) for t in TICKERS if t not in data_map]
     if missing:
         st.caption(f"Sem dados suficientes agora: {', '.join(missing)}")
 
-    def hl_status(v):
-        if v in ("ACIMA DA MÉDIA", "ACIMA"):
-            return f"background-color: rgba(16,185,129,0.25); color: {UP}; font-weight: bold;"
-        if v in ("ABAIXO DA MÉDIA", "ABAIXO"):
-            return f"background-color: rgba(239,68,68,0.25); color: {DOWN}; font-weight: bold;"
-        return ""
-
-    def hl_daily(v):
-        if pd.isna(v):
-            return ""
-        if v > 0:
-            return f"color: {UP}; font-weight: bold;"
-        if v < 0:
-            return f"color: {DOWN}; font-weight: bold;"
-        return ""
-
-    def hl_event(v):
-        if "CIMA" in v:
-            return f"color: {UP}; font-weight: bold;"
-        if "BAIXO" in v:
-            return f"color: {DOWN}; font-weight: bold;"
-        return "color: #888888;"
-
-    def hl_z(v):
-        if pd.isna(v):
-            return ""
-        if v > 1.5:
-            return f"background-color: rgba(16,185,129,0.2); color: {UP}; font-weight: bold;"
-        if v < -1.5:
-            return f"background-color: rgba(239,68,68,0.2); color: {DOWN}; font-weight: bold;"
-        return ""
-
     styled = _style_map(summary_df.style, hl_status, ["Status 15m", "EMA 8 (30m)", "Status VWAP"])
-    styled = _style_map(styled, hl_daily, ["Var. Dia (%)"])
+    styled = _style_map(styled, hl_sign, ["Var. Dia (%)"])
     styled = _style_map(styled, hl_event, ["Sinal Último Candle"])
     styled = _style_map(styled, hl_z, ["Z-Score (20d)", "Z-Score Amp (20d)"])
     styled = styled.format({
@@ -1398,6 +989,176 @@ def render_dashboard(
             stretch(st.plotly_chart, fig, key=f"chart_{group}", config={"displayModeBar": False})
 
 
+# ----------------------------------------------------------------------------
+# Aba 2 — GEX
+# ----------------------------------------------------------------------------
+@st.cache_data(ttl=GEX_REFRESH_S - 5, show_spinner=False)
+def load_gex(
+    symbols: Tuple[str, ...],
+    max_expirations: int,
+    weight_mode: str,
+    window_pct: float,
+    rate: float,
+) -> Dict[str, dict]:
+    return gex.calculate_many(
+        list(symbols),
+        r=rate,
+        max_expirations=max_expirations,
+        weight_mode=weight_mode,
+        window_pct=window_pct,
+    )
+
+
+def _fmt_level(v: float) -> str:
+    return f"{v:,.2f}" if np.isfinite(v) else "-"
+
+
+def build_gex_figure(results: Dict[str, dict], ncols: int = 2) -> go.Figure:
+    items = [(s, r) for s, r in results.items() if not r["by_strike"].empty]
+    nrows = int(np.ceil(len(items) / ncols))
+
+    def title(sym: str, r: dict) -> str:
+        return (
+            f"<b>{sym}</b> · Spot {r['spot']:,.2f} · CW {_fmt_level(r['call_wall'])} · "
+            f"PW {_fmt_level(r['put_wall'])} · ZG {_fmt_level(r['zero_gamma'])}"
+        )
+
+    fig = make_subplots(
+        rows=nrows, cols=ncols,
+        subplot_titles=[title(s, r) for s, r in items],
+        vertical_spacing=0.14 if nrows > 1 else 0.1, horizontal_spacing=0.07,
+    )
+    for i, (sym, r) in enumerate(items):
+        row, col = i // ncols + 1, i % ncols + 1
+        bs = r["by_strike"]
+        strikes = bs.index.to_numpy(dtype=float)
+        width = float(np.median(np.diff(strikes))) * 0.8 if len(strikes) > 1 else 1.0
+
+        fig.add_trace(go.Bar(
+            x=strikes, y=bs["call"] / 1e6, width=width, marker_color=UP, name="Calls",
+            hovertemplate="Strike %{x:,.2f}<br>Calls %{y:,.1f} M<extra></extra>"), row=row, col=col)
+        fig.add_trace(go.Bar(
+            x=strikes, y=bs["put"] / 1e6, width=width, marker_color=DOWN, name="Puts",
+            hovertemplate="Strike %{x:,.2f}<br>Puts %{y:,.1f} M<extra></extra>"), row=row, col=col)
+
+        marks = (
+            (r["spot"], "#ffffff", "dash", "Spot"),
+            (r["call_wall"], UP, "dashdot", "CW"),
+            (r["put_wall"], DOWN, "dashdot", "PW"),
+            (r["zero_gamma"], AMBER, "dot", "ZG"),
+        )
+        for xv, colr, dash, txt in marks:
+            if np.isfinite(xv):
+                fig.add_vline(
+                    x=xv, line_color=colr, line_dash=dash, line_width=1.4,
+                    annotation_text=txt, annotation_position="top",
+                    annotation_font_size=10, row=row, col=col,
+                )
+        fig.update_xaxes(tickfont=dict(size=10), showgrid=False, row=row, col=col)
+        fig.update_yaxes(
+            title_text="GEX (US$ M / 1%)" if col == 1 else None,
+            tickfont=dict(size=10), gridcolor="rgba(255,255,255,0.06)", row=row, col=col,
+        )
+
+    fig.update_layout(
+        height=360 * nrows,
+        template="plotly_dark",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(255,255,255,0.02)",
+        margin=dict(l=10, r=10, t=55, b=10),
+        barmode="relative",
+        showlegend=False,
+        hovermode="x unified",
+        font=dict(size=11),
+    )
+    fig.update_annotations(font_size=11)
+    return fig
+
+
+def render_gex(
+    symbols: List[str],
+    max_expirations: int,
+    weight_label: str,
+    window_pct: float,
+    rate: float,
+) -> None:
+    if not symbols:
+        st.info("Selecione ao menos um ativo na barra lateral (seção GEX).")
+        return
+
+    weight_mode = gex.WEIGHT_VOLUME if weight_label.startswith("Volume") else gex.WEIGHT_OI
+    with st.spinner("Calculando GEX (cadeia de opções)..."):
+        results = load_gex(tuple(symbols), int(max_expirations), weight_mode, float(window_pct), float(rate))
+
+    rows = []
+    for sym, r in results.items():
+        spot, zg = r["spot"], r["zero_gamma"]
+        if r["error"] and r["by_strike"].empty:
+            continue
+        exps = r["expirations"]
+        rows.append({
+            "Ativo": sym,
+            "Spot": spot,
+            "Vencimentos": exps[0] if len(exps) == 1 else f"{exps[0]} → {exps[-1]}",
+            "Contratos": r["n_contracts"],
+            "GEX Total ($M)": r["gex_total"] / 1e6,
+            "Regime": gex.gex_regime(r["gex_total"]),
+            "Call Wall": r["call_wall"],
+            "Put Wall": r["put_wall"],
+            "Zero Gamma": zg,
+            "Spot vs ZG": ("ACIMA" if spot > zg else "ABAIXO") if np.isfinite(zg) else "-",
+        })
+
+    errors = [f"{s}: {r['error']}" for s, r in results.items() if r["error"]]
+    if not rows:
+        st.warning("Sem dados de GEX no momento. " + (" | ".join(errors) if errors else ""))
+        return
+
+    table = pd.DataFrame(rows)
+    styled = _style_map(table.style, hl_status, ["Spot vs ZG"])
+    styled = _style_map(styled, hl_sign, ["GEX Total ($M)"])
+    styled = styled.format({
+        "Spot": "{:,.2f}", "Contratos": "{:,}", "GEX Total ($M)": "{:+,.1f}",
+        "Call Wall": "{:,.1f}", "Put Wall": "{:,.1f}", "Zero Gamma": "{:,.2f}",
+    }, na_rep="-")
+    stretch(st.dataframe, styled, hide_index=True)
+
+    stretch(
+        st.plotly_chart, build_gex_figure(results), key="chart_gex",
+        config={"displayModeBar": False},
+    )
+
+    if errors:
+        st.caption("Avisos: " + " | ".join(errors))
+
+    frames = [
+        r["by_strike"].reset_index().assign(ticker=sym)
+        for sym, r in results.items() if not r["by_strike"].empty
+    ]
+    if frames:
+        st.download_button(
+            "Baixar GEX por strike (CSV)",
+            data=pd.concat(frames, ignore_index=True).to_csv(index=False).encode("utf-8"),
+            file_name=f"gex_{datetime.now(TIMEZONE_NY):%Y%m%d_%H%M}.csv",
+            mime="text/csv",
+        )
+
+    st.caption(
+        f"GEX = ±Gamma(BSM) × {'Volume' if weight_mode == gex.WEIGHT_VOLUME else 'Open Interest'} × 100 × S² × 0,01 "
+        "(US$ por 1% de movimento; calls +, puts −). CW/PW = strike de maior GEX de calls / puts; "
+        "ZG = spot em que o GEX líquido muda de sinal. Vencimentos já encerrados (após 16:00 ET) são ignorados. "
+        "É um proxy: não mede o posicionamento real dos dealers, e os dados do Yahoo têm atraso."
+    )
+
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+def _fragment(fn, every):
+    """Fragmento com auto-refresh opcional (every=None => só reroda por interação)."""
+    return st.fragment(run_every=every)(fn)
+
+
 def main() -> None:
     st.title("VIÉS MACRO 15M")
 
@@ -1407,8 +1168,7 @@ def main() -> None:
         ma_len = st.number_input("Média Móvel no RSI (SMA)", min_value=2, max_value=50, value=RSI_MA_PERIOD)
         include_extended = st.checkbox("Incluir Pré / After-Market", value=False)
         closed_only = st.checkbox("Somente candles fechados (sem repaint)", value=True)
-        auto_refresh = st.checkbox("Auto-atualizar (30s)", value=True)
-        show_gex = st.checkbox("Mostrar GEX 0DTE (Yahoo)", value=True)
+        auto_refresh = st.checkbox(f"Auto-atualizar ({MACRO_REFRESH_S}s)", value=True)
         candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=78)
         ncols = st.slider("Colunas de gráficos", min_value=2, max_value=4, value=3)
 
@@ -1424,37 +1184,38 @@ def main() -> None:
             rss_weights.update(DEFAULT_RSS_WEIGHTS)
         elif weight_mode == "Ajuste manual":
             rss_weights.update(DEFAULT_RSS_WEIGHTS)
-            for key_t in ["^GSPC", "^NDX", "^VIX", "DX-Y.NYB", "HYG", "XLF"]:
+            for key_t in DEFAULT_RSS_WEIGHTS:  # todos os ativos com peso padrão (inclui SPY e QQQ)
                 rss_weights[key_t] = st.number_input(
                     f"Peso {label(key_t)}",
                     min_value=0.0,
                     max_value=5.0,
                     step=0.25,
-                    value=float(rss_weights[key_t]),
+                    value=float(DEFAULT_RSS_WEIGHTS[key_t]),
+                    key=f"w_{key_t}",
                 )
+
+        st.header("GEX")
+        gex_symbols = st.multiselect("Ativos", GEX_UNIVERSE, default=GEX_DEFAULT)
+        gex_exp = st.slider("Vencimentos (1 = 0DTE / mais próximo)", min_value=1, max_value=6, value=1)
+        gex_weight = st.radio("Ponderação", ["Volume intradiário", "Open Interest"], index=0)
+        gex_window = st.slider("Janela de strikes (± % do spot)", min_value=3, max_value=20, value=10)
+        gex_rate = st.number_input("Taxa livre de risco (% a.a.)", 0.0, 15.0, gex.DEFAULT_RATE * 100, step=0.25) / 100.0
+        gex_auto = st.checkbox(f"Auto-atualizar GEX ({GEX_REFRESH_S}s)", value=False)
 
         if stretch(st.button, "Atualizar Agora"):
             st.cache_data.clear()
 
-    args = (
-        int(rsi_len),
-        int(ma_len),
-        include_extended,
-        closed_only,
-        candles_chart,
-        ncols,
-        rss_weights,
-        show_gex,
+    macro_args = (
+        int(rsi_len), int(ma_len), include_extended, closed_only,
+        candles_chart, ncols, rss_weights,
     )
+    gex_args = (gex_symbols, int(gex_exp), gex_weight, gex_window / 100.0, float(gex_rate))
 
-    if auto_refresh:
-        @st.fragment(run_every=30)
-        def auto_updating_view():
-            render_dashboard(*args)
-
-        auto_updating_view()
-    else:
-        render_dashboard(*args)
+    tab_macro, tab_gex = st.tabs(["📊 Viés Macro 15M", "🧲 GEX"])
+    with tab_macro:
+        _fragment(lambda: render_dashboard(*macro_args), MACRO_REFRESH_S if auto_refresh else None)()
+    with tab_gex:
+        _fragment(lambda: render_gex(*gex_args), GEX_REFRESH_S if gex_auto else None)()
 
 
 if __name__ == "__main__":
