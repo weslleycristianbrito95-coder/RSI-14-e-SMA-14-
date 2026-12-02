@@ -3,7 +3,7 @@ Viés Macro 15M — RSI vs SMA, Risk Sentiment Score (RSS) e GEX intradiário.
 
 Abas:
   1. Viés Macro 15M : RSI(14) vs SMA(20) em 15m, EMA8 30m, VWAP RTH 1m, Z-Scores, RSS_t.
-  2. GEX            : GEX/DEX (alinhado ao gex.py, em US$ milhões), Call Wall, Put Wall, Gamma Flip, Zero Gamma.
+  2. GEX            : GEX/DEX (alinhado ao gex.py), Call Wall, Put Wall, Gamma Flip, Zero Gamma.
 
 Executar:  streamlit run app.py
 """
@@ -1054,7 +1054,7 @@ def build_gex_figure(results: Dict[str, dict], ncols: int = 2) -> go.Figure:
                 width=bar_width,
                 marker=dict(color=GEX_POS_COLOR, line=dict(width=0)),
                 name="GEX +",
-                hovertemplate="Strike %{x:,.2f}<br>GEX +: %{y:+,.2f} M<extra></extra>",
+                hovertemplate="Strike %{x:,.2f}<br>GEX +: %{y:+,.2f}<extra></extra>",
             ),
             row=row,
             col=col,
@@ -1066,7 +1066,7 @@ def build_gex_figure(results: Dict[str, dict], ncols: int = 2) -> go.Figure:
                 width=bar_width,
                 marker=dict(color=GEX_NEG_COLOR, line=dict(width=0)),
                 name="GEX -",
-                hovertemplate="Strike %{x:,.2f}<br>GEX -: %{y:+,.2f} M<extra></extra>",
+                hovertemplate="Strike %{x:,.2f}<br>GEX -: %{y:+,.2f}<extra></extra>",
             ),
             row=row,
             col=col,
@@ -1151,10 +1151,10 @@ def render_gex(
             "Spot": spot,
             "Vencimentos": exps[0] if len(exps) == 1 else f"{exps[0]} → {exps[-1]}",
             "Contratos": r["n_contracts"],
-            "Call GEX ($M)": r["call_gex"],
-            "Put GEX ($M)": r["put_gex"],
-            "Net GEX ($M)": r["net_gex"],
-            "Net DEX ($M)": r["net_dex"],
+            "Call GEX": r["call_gex"],
+            "Put GEX": r["put_gex"],
+            "Net GEX": r["net_gex"],
+            "Net DEX": r["net_dex"],
             "Regime": gex.gex_regime(r["net_gex"]),
             "Call Wall": r["call_wall"],
             "Put Wall": r["put_wall"],
@@ -1170,10 +1170,10 @@ def render_gex(
 
     table = pd.DataFrame(rows)
     styled = _style_map(table.style, hl_status, ["Spot vs ZG"])
-    styled = _style_map(styled, hl_sign, ["Net GEX ($M)", "Net DEX ($M)"])
+    styled = _style_map(styled, hl_sign, ["Net GEX", "Net DEX"])
     styled = styled.format({
-        "Spot": "{:,.2f}", "Contratos": "{:,}", "Call GEX ($M)": "{:+,.1f}",
-        "Put GEX ($M)": "{:+,.1f}", "Net GEX ($M)": "{:+,.1f}", "Net DEX ($M)": "{:+,.1f}",
+        "Spot": "{:,.2f}", "Contratos": "{:,}", "Call GEX": "{:+,.1f}",
+        "Put GEX": "{:+,.1f}", "Net GEX": "{:+,.1f}", "Net DEX": "{:+,.1f}",
         "Call Wall": "{:,.1f}", "Put Wall": "{:,.1f}",
         "Gamma Flip": "{:,.1f}", "Zero Gamma": "{:,.2f}",
     }, na_rep="-")
@@ -1200,12 +1200,9 @@ def render_gex(
         )
 
     st.caption(
-        f"GEX = sinal × gamma × S² × k, com k = {weight_label} × 100 / 1e6 (calls +, puts −), em US$ milhões. "
-        "DEX = delta × S × k (delta de call = N(d1); de put = N(d1) − 1), em US$ milhões. Net = Calls + Puts (com sinal). "
+        "GEX = sinal × gamma × OI × volume × 100 × 0.01 (calls +, puts −); DEX = delta × peso × 100, com T = max(dte/365, 0.001). "
         "CW/PW = strike de maior GEX de calls / menor GEX de puts; Flip = primeiro cruzamento de sinal do GEX por strike; "
-        "ZG = spot em que o GEX total, recalculado para spots hipotéticos, cruza zero. "
-        f"Filtros: OI ≥ {gex.DEFAULT_MIN_OI}, peso > 0, IV > 5% (IV zerada é recalculada pelo último preço), "
-        "T em anos com piso intradiário em minutos no 0DTE. "
+        f"ZG = spot hipotético (grade 0.94–1.06) em que o GEX total cruza zero. Filtros: OI ≥ {gex.DEFAULT_MIN_OI}, peso > 0, IV > 5%, dte ≤ 120. "
         "Vencimentos já encerrados (após 16:00 ET) são ignorados. Com o mercado fechado o volume é zero: "
         "use a ponderação Open Interest. É um proxy: não mede o posicionamento real dos dealers, e os dados do Yahoo têm atraso."
     )
@@ -1280,4 +1277,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-```[cite: 1, 2, 3]
