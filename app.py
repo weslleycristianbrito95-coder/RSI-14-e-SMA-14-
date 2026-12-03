@@ -1,8 +1,8 @@
 """
-Viés Macro 15M — RSI vs SMA, Risk Sentiment Score (RSS) e GEX intradiário.
+Viés Macro 30M — RSI vs SMA, Risk Sentiment Score (RSS) e GEX intradiário.
 
 Abas:
-  1. Viés Macro 15M : RSI(14) vs SMA(20) em 15m, EMA8 30m, VWAP RTH 1m, Z-Scores, RSS_t.
+  1. Viés Macro 30M : RSI(14) vs SMA(20) em 30m, EMA8 30m, VWAP RTH 1m, Z-Scores, RSS_t.
   2. GEX            : Gamma Exposure por volume/OI (Call Wall, Put Wall, Zero Gamma).
 
 Executar:  streamlit run app.py
@@ -21,7 +21,7 @@ import yfinance as yf
 import gex
 
 st.set_page_config(
-    page_title="Viés Macro 15M — RSI vs SMA + GEX",
+    page_title="Viés Macro 30M — RSI vs SMA + GEX",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -447,11 +447,11 @@ def fetch_and_process_data(
 ) -> Dict[str, pd.DataFrame]:
     vwap_tickers = [t for t in tickers if t in VWAP_ELIGIBLE_TICKERS]
     raw_daily = _safe_download(list(tickers), period="60d", interval="1d")
-    raw_intraday_15m = _safe_download(list(tickers), period="10d", interval="15m", prepost=include_extended)
-    raw_intraday_30m = _safe_download(list(tickers), period="10d", interval="30m", prepost=include_extended)
+    # 30m: 30 dias (limite do Yahoo para 30m é 60d) para sobrar histórico após o aquecimento RSI + SMA
+    raw_intraday_30m = _safe_download(list(tickers), period="30d", interval="30m", prepost=include_extended)
     raw_intraday_1m = _safe_download(vwap_tickers, period="2d", interval="1m", prepost=False)
 
-    if raw_intraday_15m.empty:
+    if raw_intraday_30m.empty:
         raise RuntimeError("Falha ao baixar dados do Yahoo Finance")
 
     processed: Dict[str, pd.DataFrame] = {}
@@ -515,7 +515,8 @@ def fetch_and_process_data(
                 ticker, df_1m, now_ny=now_ny, closed_only=closed_only, is_inverted=is_inverted
             )
 
-            df = _extract_ticker_df(raw_intraday_15m, ticker, len(tickers))
+            # RSI vs SMA em candles de 30 minutos
+            df = _extract_ticker_df(raw_intraday_30m, ticker, len(tickers))
             if df.empty or "Close" not in df.columns:
                 continue
             df = df.dropna(subset=["Close"]).copy()
@@ -525,7 +526,7 @@ def fetch_and_process_data(
             df = _normalize_tz(df, TIMEZONE_BRT)
 
             if closed_only:
-                df = df[df.index < now_brt.floor("15min")]
+                df = df[df.index < now_brt.floor("30min")]
 
             rsi = calculate_rsi_wilder(df["Close"], period=rsi_len)
             if sign < 0:
@@ -635,6 +636,7 @@ def render_summary_panel(
     rss_value: float, rss_regime: str, rss_color: str,
     rss_eq_value: float, rss_eq_regime: str, rss_eq_color: str,
 ) -> None:
+    # Nota: `acima_15m`/`total_15m` são mantidos por compatibilidade; agora referem-se ao RSI em 30m.
     st.markdown(SUMMARY_CSS, unsafe_allow_html=True)
 
     pcts = []
@@ -672,7 +674,7 @@ def render_summary_panel(
 
     c1, c2, c3, c4 = st.columns(4)
     c1.markdown(
-        _breadth_card("RSI vs Média · 15m", "RSI acima da sua média", acima_15m, total_15m - acima_15m),
+        _breadth_card("RSI vs Média · 30m", "RSI acima da sua média", acima_15m, total_15m - acima_15m),
         unsafe_allow_html=True,
     )
     c2.markdown(
@@ -903,7 +905,7 @@ def render_dashboard(
             "EMA 8 (30m)": ema30m_status,
             "Z-Score (20d)": z_val,
             "Z-Score Amp (20d)": z_amp,
-            "Status 15m": "ACIMA DA MÉDIA" if is_above else "ABAIXO DA MÉDIA",
+            "Status 30m": "ACIMA DA MÉDIA" if is_above else "ABAIXO DA MÉDIA",
             "Sinal Último Candle": evento,
         })
 
@@ -955,7 +957,7 @@ def render_dashboard(
     if missing:
         st.caption(f"Sem dados suficientes agora: {', '.join(missing)}")
 
-    styled = _style_map(summary_df.style, hl_status, ["Status 15m", "EMA 8 (30m)", "Status VWAP"])
+    styled = _style_map(summary_df.style, hl_status, ["Status 30m", "EMA 8 (30m)", "Status VWAP"])
     styled = _style_map(styled, hl_sign, ["Var. Dia (%)"])
     styled = _style_map(styled, hl_event, ["Sinal Último Candle"])
     styled = _style_map(styled, hl_z, ["Z-Score (20d)", "Z-Score Amp (20d)"])
@@ -977,7 +979,7 @@ def render_dashboard(
         + (" (apenas pregões completos)." if closed_only else " (inclui o dia em andamento).")
     )
 
-    st.subheader(f"RSI({rsi_len}) vs. Média ({ma_len}) — Gráfico de 15 Minutos")
+    st.subheader(f"RSI({rsi_len}) vs. Média ({ma_len}) — Gráfico de 30 Minutos")
     tabs = st.tabs(list(TICKER_GROUPS))
     for tab, (group, tks) in zip(tabs, TICKER_GROUPS.items()):
         with tab:
@@ -1160,7 +1162,7 @@ def _fragment(fn, every):
 
 
 def main() -> None:
-    st.title("VIÉS MACRO 15M")
+    st.title("VIÉS MACRO 30M")
 
     with st.sidebar:
         st.header("Parâmetros")
@@ -1169,7 +1171,7 @@ def main() -> None:
         include_extended = st.checkbox("Incluir Pré / After-Market", value=False)
         closed_only = st.checkbox("Somente candles fechados (sem repaint)", value=True)
         auto_refresh = st.checkbox(f"Auto-atualizar ({MACRO_REFRESH_S}s)", value=True)
-        candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=78)
+        candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=52)
         ncols = st.slider("Colunas de gráficos", min_value=2, max_value=4, value=3)
 
         st.header("Pesos RSS_t (w_i)")
@@ -1211,7 +1213,7 @@ def main() -> None:
     )
     gex_args = (gex_symbols, int(gex_exp), gex_weight, gex_window / 100.0, float(gex_rate))
 
-    tab_macro, tab_gex = st.tabs(["📊 Viés Macro 15M", "🧲 GEX"])
+    tab_macro, tab_gex = st.tabs(["📊 Viés Macro 30M", "🧲 GEX"])
     with tab_macro:
         _fragment(lambda: render_dashboard(*macro_args), MACRO_REFRESH_S if auto_refresh else None)()
     with tab_gex:
