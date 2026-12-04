@@ -507,6 +507,7 @@ def fetch_and_process_data(
 
             daily_change_pct = np.nan
             z_raw, z_ret, z_amp = np.nan, np.nan, np.nan
+            z_sigma_prev, z_ref_close = np.nan, np.nan
             df_d = _extract_ticker_df(raw_daily, ticker, len(tickers))
             if not df_d.empty and "Close" in df_d.columns:
                 df_d = df_d.dropna(subset=["Close"]).copy()
@@ -526,9 +527,21 @@ def fetch_and_process_data(
                     today_ny = now_ny.tz_localize(None).normalize()
                     df_z = df_d[session_dates < today_ny]
 
-                pct_z = df_z["Close"].pct_change() * 100.0
-                z_raw = zscore_last(pct_z)
-                z_ret = z_raw  # Z-Score exibido/contado NÃO é invertido (VIX, DXY, IEF, SHY incluídos)
+                # Z-Score de posição (sem média): onde o preço está em relação à distribuição
+                # dos 20 retornos diários terminados ONTEM (barras estritamente anteriores a hoje).
+                #   z = (P_agora / Close[D-2] - 1) / sigma_20d(retornos até D-1, ddof=1)
+                # Se ontem fechou em +2σ, hoje abre ~+2σ (mesma referência e mesmo σ).
+                idx_p = df_d.index
+                if idx_p.tz is not None:
+                    idx_p = idx_p.tz_convert(TIMEZONE_NY)
+                prev_mask = idx_p.tz_localize(None).normalize() < now_ny.tz_localize(None).normalize()
+                closes_prev = df_d.loc[prev_mask, "Close"].astype(float)
+                rets_prev = closes_prev.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+                if len(rets_prev) >= Z_WINDOW:
+                    sd_prev = float(rets_prev.iloc[-Z_WINDOW:].std(ddof=1))
+                    if np.isfinite(sd_prev) and sd_prev > 0:
+                        z_sigma_prev = sd_prev
+                        z_ref_close = float(closes_prev.iloc[-2])
                 if {"High", "Low"}.issubset(df_z.columns):
                     z_amp = zscore_last(log_range_return(df_z["High"], df_z["Low"]), Z_WINDOW)
 
@@ -579,6 +592,11 @@ def fetch_and_process_data(
             df = df.dropna(subset=["RSI", "RSI_MA"])
             if len(df) < 2:
                 continue
+
+            if np.isfinite(z_sigma_prev) and np.isfinite(z_ref_close) and z_ref_close > 0:
+                p_now = float(df["Close"].iloc[-1])
+                z_raw = (p_now / z_ref_close - 1.0) / z_sigma_prev
+                z_ret = z_raw  # NÃO invertido (VIX, DXY, IEF, SHY incluídos)
 
             df["Spread"] = df["RSI"] - df["RSI_MA"]
             df["Acima_Media"] = df["RSI"] > df["RSI_MA"]
@@ -1036,6 +1054,7 @@ def render_dashboard(
         "(Forex, índices e ativos sem volume confiável exibem '-'). "
         "VIX, DXY, IEF e SHY usam leitura invertida no RSI, EMA 8, VWAP e no RSS_t (via s_i), "
         "o Z-Score (20d) é exibido SEM inversão e esses 4 ativos ficam fora da contagem do card de Z-Score. "
+        "Z-Score (20d) = (preço atual ÷ fechamento de D-2 − 1) ÷ σ dos 20 retornos diários até ontem, sem subtrair média. "
         "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores"
         + (" (apenas pregões completos)." if closed_only else " (inclui o dia em andamento).")
         + " 'Ao vivo' = idade da última barra de 1m do Yahoo dentro do limite da sidebar; "
