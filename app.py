@@ -507,7 +507,7 @@ def fetch_and_process_data(
 
             daily_change_pct = np.nan
             z_raw, z_ret, z_amp = np.nan, np.nan, np.nan
-            z_sigma_prev, z_ref_close = np.nan, np.nan
+            z_rets_closed, z_close_d1, z_ref_close = None, np.nan, np.nan
             df_d = _extract_ticker_df(raw_daily, ticker, len(tickers))
             if not df_d.empty and "Close" in df_d.columns:
                 df_d = df_d.dropna(subset=["Close"]).copy()
@@ -537,11 +537,12 @@ def fetch_and_process_data(
                 prev_mask = idx_p.tz_localize(None).normalize() < now_ny.tz_localize(None).normalize()
                 closes_prev = df_d.loc[prev_mask, "Close"].astype(float)
                 rets_prev = closes_prev.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
-                if len(rets_prev) >= Z_WINDOW:
-                    sd_prev = float(rets_prev.iloc[-Z_WINDOW:].std(ddof=1))
-                    if np.isfinite(sd_prev) and sd_prev > 0:
-                        z_sigma_prev = sd_prev
-                        z_ref_close = float(closes_prev.iloc[-2])
+                # σ ao vivo: 19 retornos diários fechados (até D-1) + retorno parcial de hoje
+                # (preço atual / Close[D-1] - 1), formando a janela de 20 observações.
+                if len(rets_prev) >= Z_WINDOW - 1 and len(closes_prev) >= 2:
+                    z_rets_closed = rets_prev.iloc[-(Z_WINDOW - 1):].to_numpy(dtype=float)
+                    z_close_d1 = float(closes_prev.iloc[-1])
+                    z_ref_close = float(closes_prev.iloc[-2])  # Close[D-2]
                 if {"High", "Low"}.issubset(df_z.columns):
                     z_amp = zscore_last(log_range_return(df_z["High"], df_z["Low"]), Z_WINDOW)
 
@@ -593,10 +594,18 @@ def fetch_and_process_data(
             if len(df) < 2:
                 continue
 
-            if np.isfinite(z_sigma_prev) and np.isfinite(z_ref_close) and z_ref_close > 0:
+            if (
+                z_rets_closed is not None
+                and np.isfinite(z_close_d1) and z_close_d1 > 0
+                and np.isfinite(z_ref_close) and z_ref_close > 0
+            ):
                 p_now = float(df["Close"].iloc[-1])
-                z_raw = (p_now / z_ref_close - 1.0) / z_sigma_prev
-                z_ret = z_raw  # NÃO invertido (VIX, DXY, IEF, SHY incluídos)
+                r_today = p_now / z_close_d1 - 1.0                      # retorno parcial de hoje
+                sample = np.append(z_rets_closed, r_today)              # 19 fechados + hoje = 20
+                sd_live = float(np.std(sample, ddof=1))
+                if np.isfinite(sd_live) and sd_live > 0:
+                    z_raw = (p_now / z_ref_close - 1.0) / sd_live       # numerador: vs Close[D-2]
+                    z_ret = z_raw  # NÃO invertido (VIX, DXY, IEF, SHY incluídos)
 
             df["Spread"] = df["RSI"] - df["RSI_MA"]
             df["Acima_Media"] = df["RSI"] > df["RSI_MA"]
@@ -1054,7 +1063,7 @@ def render_dashboard(
         "(Forex, índices e ativos sem volume confiável exibem '-'). "
         "VIX, DXY, IEF e SHY usam leitura invertida no RSI, EMA 8, VWAP e no RSS_t (via s_i), "
         "o Z-Score (20d) é exibido SEM inversão e esses 4 ativos ficam fora da contagem do card de Z-Score. "
-        "Z-Score (20d) = (preço atual ÷ fechamento de D-2 − 1) ÷ σ dos 20 retornos diários até ontem, sem subtrair média. "
+        "Z-Score (20d) = (preço atual ÷ fechamento de D-2 − 1) ÷ σ ao vivo (19 retornos diários fechados + retorno parcial de hoje), sem subtrair média no numerador. "
         "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores"
         + (" (apenas pregões completos)." if closed_only else " (inclui o dia em andamento).")
         + " 'Ao vivo' = idade da última barra de 1m do Yahoo dentro do limite da sidebar; "
