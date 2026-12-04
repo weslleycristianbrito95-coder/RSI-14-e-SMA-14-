@@ -5,6 +5,10 @@ Abas:
   1. Viés Macro 15M : RSI(14) vs SMA(20) em 15m, EMA8 30m, VWAP RTH 1m, Z-Scores, RSS_t.
   2. GEX            : Gamma Exposure por volume/OI (Call Wall, Put Wall, Zero Gamma).
 
+Placar estatístico (cards, placar 0-100 e RSS): considera SOMENTE ativos "ao vivo",
+isto é, cuja última barra de 1 minuto do Yahoo tem no máximo MAX_DATA_DELAY_MIN de atraso.
+Ativos com mercado fechado (ou feed atrasado) continuam na tabela/gráficos, mas ficam fora do placar.
+
 Executar:  streamlit run app.py
 """
 from datetime import datetime, time
@@ -102,6 +106,10 @@ RTH_CLOSE_ET = time(16, 0)
 MACRO_REFRESH_S = 30
 GEX_REFRESH_S = 60
 
+# Atraso máximo (min) da última barra de 1m para o ativo entrar no placar estatístico
+MAX_DATA_DELAY_MIN = 1.0
+BAR_DURATION_S = 60.0  # uma barra rotulada 10:00 só fecha às 10:01
+
 TIMEZONE_BRT = pytz.timezone("America/Sao_Paulo")
 TIMEZONE_NY = pytz.timezone("America/New_York")
 
@@ -165,6 +173,14 @@ def hl_z(v):
     return ""
 
 
+def hl_live(v):
+    if v == "SIM":
+        return f"color: {UP}; font-weight: bold;"
+    if v == "NÃO":
+        return f"color: {DOWN}; font-weight: bold;"
+    return ""
+
+
 # ----------------------------------------------------------------------------
 # Cálculos
 # ----------------------------------------------------------------------------
@@ -202,6 +218,19 @@ def log_range_return(high: pd.Series, low: pd.Series) -> pd.Series:
     rng = (high - low).where(lambda s: s > 0)
     with np.errstate(divide="ignore", invalid="ignore"):
         return np.log(rng / rng.shift(1))
+
+
+def data_age_seconds(last_ts, now_utc: pd.Timestamp) -> float:
+    """Idade (s) da última barra de 1m, medida a partir do INÍCIO da barra. NaN se não há dado."""
+    if last_ts is None or pd.isna(last_ts):
+        return np.nan
+    return max(0.0, float((now_utc - last_ts).total_seconds()))
+
+
+def is_live(age_s: float, max_delay_min: float) -> bool:
+    """Ativo ao vivo = última barra de 1m com no máximo `max_delay_min` de atraso
+    (+ a duração da própria barra, pois ela só fecha 60 s após o rótulo)."""
+    return bool(np.isfinite(age_s) and age_s <= max_delay_min * 60.0 + BAR_DURATION_S)
 
 
 def _rss_regime(rss: float) -> Tuple[str, str]:
@@ -437,6 +466,19 @@ def _safe_download(tickers: List[str], **kwargs) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+def _last_bar_utc(df_1m: pd.DataFrame):
+    """Timestamp (UTC) do início da última barra de 1m com Close válido; NaT se não houver."""
+    if df_1m is None or df_1m.empty or "Close" not in df_1m.columns:
+        return pd.NaT
+    d1 = df_1m.dropna(subset=["Close"])
+    if d1.empty:
+        return pd.NaT
+    t_last = d1.index[-1]
+    if t_last.tzinfo is None:
+        return t_last.tz_localize("UTC")
+    return t_last.tz_convert("UTC")
+
+
 @st.cache_data(ttl=25, show_spinner=False)
 def fetch_and_process_data(
     tickers: Tuple[str, ...],
@@ -445,11 +487,11 @@ def fetch_and_process_data(
     include_extended: bool,
     closed_only: bool,
 ) -> Dict[str, pd.DataFrame]:
-    vwap_tickers = [t for t in tickers if t in VWAP_ELIGIBLE_TICKERS]
     raw_daily = _safe_download(list(tickers), period="60d", interval="1d")
     raw_intraday_15m = _safe_download(list(tickers), period="10d", interval="15m", prepost=include_extended)
     raw_intraday_30m = _safe_download(list(tickers), period="10d", interval="30m", prepost=include_extended)
-    raw_intraday_1m = _safe_download(vwap_tickers, period="2d", interval="1m", prepost=False)
+    # 1m para TODOS os ativos: serve à VWAP (que já filtra RTH internamente) e à checagem de atraso.
+    raw_intraday_1m = _safe_download(list(tickers), period="2d", interval="1m", prepost=include_extended)
 
     if raw_intraday_15m.empty:
         raise RuntimeError("Falha ao baixar dados do Yahoo Finance")
@@ -510,7 +552,8 @@ def fetch_and_process_data(
                             raw_above = bool(last_close_30m > ema8_30m)
                             above_ema8_30m = (not raw_above) if is_inverted else raw_above
 
-            df_1m = _extract_ticker_df(raw_intraday_1m, ticker, len(vwap_tickers))
+            df_1m = _extract_ticker_df(raw_intraday_1m, ticker, len(tickers))
+            last_1m_ts = _last_bar_utc(df_1m)
             vwap_rth, above_vwap_rth = calculate_rth_anchored_vwap(
                 ticker, df_1m, now_ny=now_ny, closed_only=closed_only, is_inverted=is_inverted
             )
@@ -546,6 +589,7 @@ def fetch_and_process_data(
             df["Z_Raw_20d"] = z_raw
             df["Z_Score_20d"] = z_ret
             df["Z_Score_Amp_20d"] = z_amp
+            df["Last_1m_UTC"] = last_1m_ts
             processed[ticker] = df
         except Exception:
             continue
@@ -818,6 +862,7 @@ def render_dashboard(
     candles_chart: int,
     ncols: int,
     rss_weights: Dict[str, float],
+    max_delay: float,
 ) -> None:
     try:
         with st.spinner("Atualizando cotações..."):
@@ -836,6 +881,8 @@ def render_dashboard(
     vwap_above_count = 0
     vwap_below_count = 0
     z_pos, z_neg = 0, 0
+    live_total = 0
+    now_utc = pd.Timestamp.now(tz="UTC")
     rsi_col, ma_col = f"RSI ({rsi_len})", f"Média RSI ({ma_len})"
 
     for ticker in TICKERS:
@@ -843,29 +890,35 @@ def render_dashboard(
         if df is None:
             continue
         last, prev = df.iloc[-1], df.iloc[-2]
+
+        # Atraso da última barra de 1m -> só ativos "ao vivo" entram no placar estatístico.
+        age_s = data_age_seconds(last["Last_1m_UTC"], now_utc)
+        live = is_live(age_s, max_delay)
+        live_total += int(live)
+
         is_above, was_above = bool(last["Acima_Media"]), bool(prev["Acima_Media"])
-        acima_count += is_above
+        acima_count += int(is_above and live)
 
         above_30m = last["Above_EMA8_30m"]
         if pd.notna(above_30m):
-            if bool(above_30m):
-                ema30m_above_count += 1
-                ema30m_status = "ACIMA"
-            else:
-                ema30m_below_count += 1
-                ema30m_status = "ABAIXO"
+            if live:
+                if bool(above_30m):
+                    ema30m_above_count += 1
+                else:
+                    ema30m_below_count += 1
+            ema30m_status = "ACIMA" if bool(above_30m) else "ABAIXO"
         else:
             ema30m_status = "-"
 
         vwap_val = float(last["VWAP_RTH"]) if pd.notna(last["VWAP_RTH"]) else np.nan
         above_vwap = last["Above_VWAP_RTH"]
         if pd.notna(above_vwap):
-            if bool(above_vwap):
-                vwap_above_count += 1
-                vwap_status = "ACIMA"
-            else:
-                vwap_below_count += 1
-                vwap_status = "ABAIXO"
+            if live:
+                if bool(above_vwap):
+                    vwap_above_count += 1
+                else:
+                    vwap_below_count += 1
+            vwap_status = "ACIMA" if bool(above_vwap) else "ABAIXO"
         else:
             vwap_status = "-"
 
@@ -873,10 +926,10 @@ def render_dashboard(
 
         z_val = float(last["Z_Score_20d"]) if pd.notna(last["Z_Score_20d"]) else np.nan
         z_raw_val = float(last["Z_Raw_20d"]) if pd.notna(last["Z_Raw_20d"]) else np.nan
-        if pd.notna(z_val):
-            z_pos += z_val > 0
-            z_neg += z_val < 0
-        if pd.notna(z_raw_val):
+        if live and pd.notna(z_val):
+            z_pos += int(z_val > 0)
+            z_neg += int(z_val < 0)
+        if live and pd.notna(z_raw_val):
             s_i = -1.0 if ticker in INVERTED_TICKERS else 1.0
             w_i = float(rss_weights.get(ticker, 1.0))
             rss_inputs.append((label(ticker), z_raw_val, s_i, w_i))
@@ -892,6 +945,8 @@ def render_dashboard(
         rows.append({
             "Grupo": GROUP_OF[ticker],
             "Ativo": label(ticker),
+            "Ao vivo": "SIM" if live else "NÃO",
+            "Atraso 1m (s)": age_s,
             "Último Candle (BRT)": df.index[-1].strftime("%d/%m %H:%M"),
             "Preço": fmt_price(ticker, float(last["Close"])),
             "VWAP RTH (1m)": fmt_price(ticker, vwap_val),
@@ -913,12 +968,16 @@ def render_dashboard(
     rss_eq_val, rss_eq_regime, rss_eq_color = calculate_unweighted_rss(rss_detail_df)
 
     render_summary_panel(
-        int(acima_count), int(total),
+        int(acima_count), int(live_total),
         int(ema30m_above_count), int(ema30m_below_count),
         int(vwap_above_count), int(vwap_below_count),
         int(z_pos), int(z_neg),
         rss_val, rss_regime, rss_color,
         rss_eq_val, rss_eq_regime, rss_eq_color,
+    )
+    st.caption(
+        f"Placar e RSS usam apenas ativos ao vivo (última barra de 1m com ≤ {max_delay:g} min de atraso): "
+        f"{live_total} de {total} ativos no momento."
     )
 
     if not rss_detail_df.empty:
@@ -959,7 +1018,9 @@ def render_dashboard(
     styled = _style_map(styled, hl_sign, ["Var. Dia (%)"])
     styled = _style_map(styled, hl_event, ["Sinal Último Candle"])
     styled = _style_map(styled, hl_z, ["Z-Score (20d)", "Z-Score Amp (20d)"])
+    styled = _style_map(styled, hl_live, ["Ao vivo"])
     styled = styled.format({
+        "Atraso 1m (s)": "{:.0f}",
         "Var. Dia (%)": "{:+.2f}%",
         rsi_col: "{:.2f}",
         ma_col: "{:.2f}",
@@ -975,6 +1036,8 @@ def render_dashboard(
         "VIX, DXY, IEF e SHY usam leitura invertida nos indicadores de viés e no RSS_t. "
         "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores"
         + (" (apenas pregões completos)." if closed_only else " (inclui o dia em andamento).")
+        + " 'Ao vivo' = idade da última barra de 1m do Yahoo dentro do limite da sidebar; "
+        "ativos fechados ou com feed atrasado aparecem na tabela, mas não entram no placar."
     )
 
     st.subheader(f"RSI({rsi_len}) vs. Média ({ma_len}) — Gráfico de 15 Minutos")
@@ -1168,6 +1231,11 @@ def main() -> None:
         ma_len = st.number_input("Média Móvel no RSI (SMA)", min_value=2, max_value=50, value=RSI_MA_PERIOD)
         include_extended = st.checkbox("Incluir Pré / After-Market", value=False)
         closed_only = st.checkbox("Somente candles fechados (sem repaint)", value=True)
+        max_delay = st.number_input(
+            "Atraso máx. p/ placar (min)", min_value=0.0, max_value=15.0,
+            value=MAX_DATA_DELAY_MIN, step=0.5,
+            help="Ativos cuja última barra de 1m tem mais atraso que isso (ou mercado fechado) ficam fora do placar.",
+        )
         auto_refresh = st.checkbox(f"Auto-atualizar ({MACRO_REFRESH_S}s)", value=True)
         candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=78)
         ncols = st.slider("Colunas de gráficos", min_value=2, max_value=4, value=3)
@@ -1207,7 +1275,7 @@ def main() -> None:
 
     macro_args = (
         int(rsi_len), int(ma_len), include_extended, closed_only,
-        candles_chart, ncols, rss_weights,
+        candles_chart, ncols, rss_weights, float(max_delay),
     )
     gex_args = (gex_symbols, int(gex_exp), gex_weight, gex_window / 100.0, float(gex_rate))
 
