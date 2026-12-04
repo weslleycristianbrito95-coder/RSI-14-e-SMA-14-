@@ -528,7 +528,7 @@ def fetch_and_process_data(
 
                 pct_z = df_z["Close"].pct_change() * 100.0
                 z_raw = zscore_last(pct_z)
-                z_ret = zscore_last(pct_z * sign)
+                z_ret = z_raw  # Z-Score exibido/contado NÃO é invertido (VIX, DXY, IEF, SHY incluídos)
                 if {"High", "Low"}.issubset(df_z.columns):
                     z_amp = zscore_last(log_range_return(df_z["High"], df_z["Low"]), Z_WINDOW)
 
@@ -926,7 +926,8 @@ def render_dashboard(
 
         z_val = float(last["Z_Score_20d"]) if pd.notna(last["Z_Score_20d"]) else np.nan
         z_raw_val = float(last["Z_Raw_20d"]) if pd.notna(last["Z_Raw_20d"]) else np.nan
-        if live and pd.notna(z_val):
+        # Card de Z-Score: exclui VIX, DXY, IEF e SHY (z bruto não tem leitura risk-on comparável).
+        if live and pd.notna(z_val) and ticker not in INVERTED_TICKERS:
             z_pos += int(z_val > 0)
             z_neg += int(z_val < 0)
         if live and pd.notna(z_raw_val):
@@ -1033,7 +1034,8 @@ def render_dashboard(
     st.caption(
         "VWAP RTH (1m) ancorada em 09:30 ET calculada apenas para ETFs e Ações com volume positivo "
         "(Forex, índices e ativos sem volume confiável exibem '-'). "
-        "VIX, DXY, IEF e SHY usam leitura invertida nos indicadores de viés e no RSS_t. "
+        "VIX, DXY, IEF e SHY usam leitura invertida no RSI, EMA 8, VWAP e no RSS_t (via s_i), "
+        "o Z-Score (20d) é exibido SEM inversão e esses 4 ativos ficam fora da contagem do card de Z-Score. "
         "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores"
         + (" (apenas pregões completos)." if closed_only else " (inclui o dia em andamento).")
         + " 'Ao vivo' = idade da última barra de 1m do Yahoo dentro do limite da sidebar; "
