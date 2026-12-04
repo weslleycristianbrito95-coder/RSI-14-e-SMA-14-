@@ -107,7 +107,7 @@ MACRO_REFRESH_S = 30
 GEX_REFRESH_S = 60
 
 # Atraso máximo (min) da última barra de 1m para o ativo entrar no placar estatístico
-MAX_DATA_DELAY_MIN = 1.0
+MAX_DATA_DELAY_MIN = 2.0
 BAR_DURATION_S = 60.0  # uma barra rotulada 10:00 só fecha às 10:01
 
 TIMEZONE_BRT = pytz.timezone("America/Sao_Paulo")
