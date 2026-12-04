@@ -45,7 +45,7 @@ st.markdown(
 # ----------------------------------------------------------------------------
 TICKER_GROUPS: Dict[str, list] = {
     "Índices & ETFs": [
-        "^GSPC", "^DJI", "^RUT", "^NDX",
+        "^GSPC", "^DJI", "^NDX",
         "SPY", "QQQ", "SMH", "IGV", "XLK", "XLC", "XLY",
         "HYG", "IEF", "SHY",
     ],
@@ -70,10 +70,14 @@ VWAP_ELIGIBLE_TICKERS = {
 
 # Ativos lidos de forma invertida (queda do ativo = viés de alta para risco)
 INVERTED_TICKERS = {"^VIX", "DX-Y.NYB", "IEF", "SHY"}
+
+# Ativos fora do card de Z-Score. IEF e SHY ENTRAM no card, com leitura invertida
+# (z de preço > 0 = bonds sobem = risk-off, logo contam como negativo).
+Z_CARD_EXCLUDED = {"^VIX", "DX-Y.NYB"}
+
 LABELS = {
     "^GSPC": "US500",
     "^DJI": "US30",
-    "^RUT": "US2000",
     "^NDX": "USTECH100",
     "^VIX": "VIX (inv)",
     "DX-Y.NYB": "DXY (inv)",
@@ -605,7 +609,7 @@ def fetch_and_process_data(
                 sd_live = float(np.std(sample, ddof=1))
                 if np.isfinite(sd_live) and sd_live > 0:
                     z_raw = (p_now / z_ref_close - 1.0) / sd_live       # numerador: vs Close[D-2]
-                    z_ret = z_raw  # NÃO invertido (VIX, DXY, IEF, SHY incluídos)
+                    z_ret = z_raw  # NÃO invertido na tabela (VIX, DXY, IEF, SHY incluídos)
 
             df["Spread"] = df["RSI"] - df["RSI_MA"]
             df["Acima_Media"] = df["RSI"] > df["RSI_MA"]
@@ -755,7 +759,10 @@ def render_summary_panel(
         unsafe_allow_html=True,
     )
     c4.markdown(
-        _breadth_card("Z-Score retorno · 20d", "Ativos com z > 0 vs z < 0", z_pos, z_neg, "Positivos", "Negativos"),
+        _breadth_card(
+            "Z-Score retorno · 20d", "z direcional (IEF/SHY invertidos)",
+            z_pos, z_neg, "Positivos", "Negativos",
+        ),
         unsafe_allow_html=True,
     )
 
@@ -953,10 +960,12 @@ def render_dashboard(
 
         z_val = float(last["Z_Score_20d"]) if pd.notna(last["Z_Score_20d"]) else np.nan
         z_raw_val = float(last["Z_Raw_20d"]) if pd.notna(last["Z_Raw_20d"]) else np.nan
-        # Card de Z-Score: exclui VIX, DXY, IEF e SHY (z bruto não tem leitura risk-on comparável).
-        if live and pd.notna(z_val) and ticker not in INVERTED_TICKERS:
-            z_pos += int(z_val > 0)
-            z_neg += int(z_val < 0)
+        # Card de Z-Score: exclui VIX e DXY. IEF e SHY entram com leitura invertida
+        # (z de preço > 0 = bonds sobem = risk-off, logo contam como negativo).
+        if live and pd.notna(z_val) and ticker not in Z_CARD_EXCLUDED:
+            z_dir = -z_val if ticker in INVERTED_TICKERS else z_val
+            z_pos += int(z_dir > 0)
+            z_neg += int(z_dir < 0)
         if live and pd.notna(z_raw_val):
             s_i = -1.0 if ticker in INVERTED_TICKERS else 1.0
             w_i = float(rss_weights.get(ticker, 1.0))
@@ -1062,7 +1071,7 @@ def render_dashboard(
         "VWAP RTH (1m) ancorada em 09:30 ET calculada apenas para ETFs e Ações com volume positivo "
         "(Forex, índices e ativos sem volume confiável exibem '-'). "
         "VIX, DXY, IEF e SHY usam leitura invertida no RSI, EMA 8, VWAP e no RSS_t (via s_i), "
-        "o Z-Score (20d) é exibido SEM inversão e esses 4 ativos ficam fora da contagem do card de Z-Score. "
+        "o Z-Score (20d) é exibido SEM inversão na tabela; no card de Z-Score, IEF e SHY entram com sinal invertido, e VIX e DXY ficam de fora. "
         "Z-Score (20d) = (preço atual ÷ fechamento de D-2 − 1) ÷ σ ao vivo (19 retornos diários fechados + retorno parcial de hoje), sem subtrair média no numerador. "
         "Z-Score Amp = z-score do retorno logarítmico da amplitude diária contra os 20 pregões anteriores"
         + (" (apenas pregões completos)." if closed_only else " (inclui o dia em andamento).")
