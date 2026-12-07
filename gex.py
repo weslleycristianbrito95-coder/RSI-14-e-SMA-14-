@@ -1,357 +1,374 @@
 """
-gex.py — GEX / DEX a partir da cadeia pública de opções (yfinance).
+gex.py — Gamma Exposure (GEX) intradiário via cadeia de opções do Yahoo Finance.
 
-Cálculo do GEX usando:
-  T      = max(dte/365, 0.001)                  (dte em dias inteiros)
-  d1     = [ln(S/K) + (r + σ²/2)T] / (σ√T)
-  gamma  = φ(d1) / (S σ √T)
-  GEX    = sinal × gamma × oi × volume × 100 × 0.01   (calls +, puts −)
-  DEX    = delta × oi × volume × 100            (alinhado à planilha quando vol e oi > 0)
+Interface usada pelo app.py (inalterada):
+    WEIGHT_VOLUME, WEIGHT_OI, DEFAULT_RATE
+    gex_regime(gex_total) -> str
+    calculate_many(symbols, r, max_expirations, weight_mode, window_pct) -> {símbolo: dict}
 
-Filtros: OI >= min_oi, peso > 0, IV > 5%, strikes dentro de ±window_pct do spot, dte <= 120.
-IV < 5% (comum fora do pregão) é recalculada pelo último preço negociado.
-Walls: maior GEX de calls / menor (mais negativo) GEX de puts.
-Gamma flip: primeiro cruzamento de sinal do GEX líquido por strike.
-Zero gamma: spot hipotético (grade 0.94–1.06) em que o GEX total cruza zero.
+Melhorias de precisão em relação a um BSM "simples":
+  1. T = tempo (em anos, com minutos) até 16:00 ET do vencimento, com piso de 15 min
+     (gamma ~ 1/sqrt(T) explode perto do fechamento em 0DTE).
+  2. IV recalculada pelo MID (bid+ask)/2 invertendo o BSM; a IV do Yahoo é só fallback
+     e só vale entre MIN_IV e MAX_IV.
+  3. Contratos sem cotação (bid = ask = 0) são descartados.
+  4. BSM com dividend yield (Merton): q por ativo (aproximação fixa em DIVIDEND_YIELD).
+  5. Zero Gamma por VARREDURA DE SPOT: recalcula o gamma de todos os contratos para uma
+     grade de spots e acha onde o GEX líquido troca de sinal (cruzamento mais próximo do spot).
+  6. Call Wall = maior GEX de calls em strikes >= spot; Put Wall = maior |GEX| de puts em strikes <= spot.
+  7. Fallback automático para Open Interest se o volume do dia vier zerado (mercado fechado/pré),
+     sinalizado em r["error"] como aviso (o app mostra em "Avisos").
+  8. Download das cadeias em paralelo (ThreadPoolExecutor), por vencimento e por símbolo.
 
-Aviso: calls + / puts − e uso de volume/OI são PROXIES; não medem o posicionamento
-real dos dealers. Dados do Yahoo têm atraso. Fora do pregão o volume é zero e o
-modo Volume × OI fica sem contratos (use "Open Interest" nesse caso).
+GEX (US$ por 1% de movimento) = ± Gamma(BSM) × peso × 100 × S² × 0,01  (calls +, puts −).
+É um proxy: não mede o posicionamento real dos dealers, e os dados do Yahoo têm atraso.
+
+Chaves retornadas por símbolo:
+    symbol, spot, call_wall, put_wall, zero_gamma, gex_total, by_strike (index = strike;
+    colunas "call" e "put", put negativo), expirations, n_contracts, error,
+    by_expiry (GEX total por vencimento), profile (DataFrame spot x gex líquido),
+    weight_used, dte_days (dias até o 1º vencimento usado).
 """
 from __future__ import annotations
 
-import logging
+import math
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
-from typing import Any, Dict, Optional, Sequence
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
+import pytz
+import yfinance as yf
 
-log = logging.getLogger(__name__)
+try:  # scipy é opcional
+    from scipy.special import ndtr as _ndtr
+except Exception:  # pragma: no cover
+    _erf = np.frompyfunc(math.erf, 1, 1)
 
-NY_TZ = "America/New_York"
-MARKET_CLOSE_HHMM = "16:00"
-CONTRACT_MULTIPLIER = 100
-GEX_SCALE_FACTOR = 0.01
-DEFAULT_RATE = 0.05              # risk_free do engine
-DEFAULT_WINDOW_PCT = 0.10        # strike_range do engine
-DEFAULT_MIN_OI = 50              # min_oi do engine
-IV_MIN, IV_MAX_FIX = 0.05, 2.0   # IV mínima / IV máxima aceita ao recalcular
-MAX_DTE = 120                    # acima disso o engine descarta ("OTHER")
-ZERO_GAMMA_GRID = np.linspace(0.94, 1.06, 49)
+    def _ndtr(x):
+        x = np.asarray(x, dtype=float)
+        return 0.5 * (1.0 + _erf(x / math.sqrt(2.0)).astype(float))
+
 
 WEIGHT_VOLUME = "volume"
-WEIGHT_OI = "open_interest"
-WEIGHT_VOL_OI = "vol_oi"         # Volume x Open Interest (padrão)
+WEIGHT_OI = "oi"
+DEFAULT_RATE = 0.045
 
-RAW_COLUMNS = ["expiration", "type", "strike", "iv", "volume", "open_interest", "last_price", "dte"]
-OUT_COLUMNS = RAW_COLUMNS + ["weight", "T", "sign", "gamma", "gex", "dex"]
+TZ_NY = pytz.timezone("America/New_York")
+SQRT_2PI = math.sqrt(2.0 * math.pi)
+YEAR_S = 365.0 * 24.0 * 3600.0
+T_FLOOR = 15.0 * 60.0 / YEAR_S          # 15 min
+MIN_IV, MAX_IV = 0.02, 3.0
+GRID_POINTS = 161
+MAX_WORKERS = 6
 
-
-# ---------------------------------------------------------------------------
-# Black-Scholes
-# ---------------------------------------------------------------------------
-def _bs_px(S, K, T, r, sig, call):
-    sq = np.sqrt(T)
-    d1 = (np.log(S / K) + (r + 0.5 * sig**2) * T) / (sig * sq)
-    d2 = d1 - sq * sig
-    return np.where(
-        call,
-        S * norm.cdf(d1) - K * np.exp(-r * T) * norm.cdf(d2),
-        K * np.exp(-r * T) * norm.cdf(-d2) - S * norm.cdf(-d1),
-    )
-
-
-def _iv_from_price(S, K, T, r, px, call):
-    """IV implícita pelo último preço (bisseção vetorizada). NaN se o preço for incoerente."""
-    K, T, px, call = (np.asarray(x) for x in np.broadcast_arrays(K, T, px, call))
-    lo, hi = np.full(K.shape, 0.01), np.full(K.shape, 3.0)
-    for _ in range(40):
-        mid = (lo + hi) / 2
-        up = _bs_px(S, K, T, r, mid, call) < px
-        lo, hi = np.where(up, mid, lo), np.where(up, hi, mid)
-    ok = (px > _bs_px(S, K, T, r, np.full(K.shape, 0.01), call) + 1e-6) & (
-        px < _bs_px(S, K, T, r, np.full(K.shape, 3.0), call)
-    )
-    return np.where(ok, (lo + hi) / 2, np.nan)
+# Dividend yield aproximado (a.a.). Ajuste se quiser mais precisão.
+DIVIDEND_YIELD: Dict[str, float] = {
+    "SPY": 0.013, "^SPX": 0.013, "^GSPC": 0.013,
+    "QQQ": 0.006, "^NDX": 0.007,
+    "IWM": 0.012, "DIA": 0.017,
+    "NVDA": 0.0003, "TSLA": 0.0, "AAPL": 0.005, "MSFT": 0.007, "AMZN": 0.0,
+}
 
 
-def _greeks(df: pd.DataFrame, S, r: float) -> Dict[str, np.ndarray]:
-    """Calcula gamma, GEX e DEX por contrato."""
-    T = df["T"].to_numpy(float)
-    sig = df["iv"].to_numpy(float)
-    K = df["strike"].to_numpy(float)
-    oi = df["open_interest"].to_numpy(float)
-    vol = df["volume"].to_numpy(float)
-    w = df["weight"].to_numpy(float)
-    call = (df["type"] == "call").to_numpy()
-    sgn = np.where(call, 1.0, -1.0)
-
-    sq = np.sqrt(T)
-    d1 = (np.log(S / K) + (r + 0.5 * sig**2) * T) / (sig * sq)
-    gamma = norm.pdf(d1) / (S * sig * sq)
-    delta = np.where(call, norm.cdf(d1), norm.cdf(d1) - 1.0)
-
-    # GEX: ajuste aqui caso você confirme a fórmula exata das colunas call/put da planilha
-    gex = sgn * gamma * oi * vol * CONTRACT_MULTIPLIER * GEX_SCALE_FACTOR
-
-    # DEX da planilha: OI * Volume * Delta * 100 (fallback para weight * Delta * 100 se weight != oi*vol)
-    dex = delta * w * CONTRACT_MULTIPLIER
-
-    return {
-        "gamma": gamma,
-        "delta": delta,
-        "gex": gex,
-        "dex": dex,
-    }
+# ----------------------------------------------------------------------------
+# Black-Scholes-Merton
+# ----------------------------------------------------------------------------
+def bsm_gamma(S, K, T, sigma, r, q):
+    """Gamma BSM com dividend yield. Aceita arrays (broadcast)."""
+    vol_t = sigma * np.sqrt(T)
+    d1 = (np.log(S / K) + (r - q + 0.5 * sigma ** 2) * T) / vol_t
+    return np.exp(-q * T) * np.exp(-0.5 * d1 ** 2) / (SQRT_2PI * S * vol_t)
 
 
-# ---------------------------------------------------------------------------
-# Cálculo puro (sem rede)
-# ---------------------------------------------------------------------------
-def compute_gex_frame(
-    raw: pd.DataFrame,
+def bsm_price(S, K, T, sigma, r, q, is_call):
+    vol_t = sigma * np.sqrt(T)
+    d1 = (np.log(S / K) + (r - q + 0.5 * sigma ** 2) * T) / vol_t
+    d2 = d1 - vol_t
+    disc_q, disc_r = np.exp(-q * T), np.exp(-r * T)
+    call = S * disc_q * _ndtr(d1) - K * disc_r * _ndtr(d2)
+    put = K * disc_r * _ndtr(-d2) - S * disc_q * _ndtr(-d1)
+    return np.where(is_call, call, put)
+
+
+def implied_vol(price, S, K, T, r, q, is_call, iters: int = 50) -> np.ndarray:
+    """IV por bisseção vetorizada. NaN quando o preço está fora dos limites do BSM."""
+    price = np.asarray(price, dtype=float)
+    K = np.asarray(K, dtype=float)
+    is_call = np.asarray(is_call, dtype=bool)
+    lo = np.full(price.shape, MIN_IV)
+    hi = np.full(price.shape, MAX_IV)
+    p_lo = bsm_price(S, K, T, lo, r, q, is_call)
+    p_hi = bsm_price(S, K, T, hi, r, q, is_call)
+    valid = np.isfinite(price) & (price >= p_lo) & (price <= p_hi)
+    for _ in range(iters):
+        mid = 0.5 * (lo + hi)
+        too_high = bsm_price(S, K, T, mid, r, q, is_call) > price
+        hi = np.where(too_high, mid, hi)
+        lo = np.where(too_high, lo, mid)
+    return np.where(valid, 0.5 * (lo + hi), np.nan)
+
+
+# ----------------------------------------------------------------------------
+# Tempo, spot, regime
+# ----------------------------------------------------------------------------
+def years_to_close(expiry: str, now_ny: pd.Timestamp) -> float:
+    """Anos até 16:00 ET do vencimento, com piso de 15 min."""
+    exp_close = pd.Timestamp(expiry).tz_localize(TZ_NY) + pd.Timedelta(hours=16)
+    return max((exp_close - now_ny).total_seconds() / YEAR_S, T_FLOOR)
+
+
+def gex_regime(gex_total: float) -> str:
+    if gex_total is None or not np.isfinite(gex_total) or abs(gex_total) < 1e5:
+        return "NEUTRO"
+    return "GAMMA POSITIVO (estabiliza)" if gex_total > 0 else "GAMMA NEGATIVO (amplifica)"
+
+
+def _get_spot(tk: yf.Ticker) -> float:
+    try:
+        v = float(tk.fast_info["last_price"])
+        if np.isfinite(v) and v > 0:
+            return v
+    except Exception:
+        pass
+    try:
+        h = tk.history(period="1d", interval="1m")
+        h = h.dropna(subset=["Close"])
+        if not h.empty:
+            return float(h["Close"].iloc[-1])
+    except Exception:
+        pass
+    return float("nan")
+
+
+# ----------------------------------------------------------------------------
+# Limpeza da cadeia
+# ----------------------------------------------------------------------------
+_NUM_COLS = ("strike", "bid", "ask", "lastPrice", "volume", "openInterest", "impliedVolatility")
+
+
+def prepare_expiry(
+    calls: Optional[pd.DataFrame],
+    puts: Optional[pd.DataFrame],
     spot: float,
-    r: float = DEFAULT_RATE,
-    weight_mode: str = WEIGHT_VOL_OI,
-    window_pct: float = DEFAULT_WINDOW_PCT,
-    min_oi: int = DEFAULT_MIN_OI,
+    T: float,
+    r: float,
+    q: float,
+    window_pct: float,
 ) -> pd.DataFrame:
-    """Filtra a cadeia e calcula gamma, GEX e DEX por contrato. `raw` precisa das colunas RAW_COLUMNS."""
-    empty = pd.DataFrame(columns=OUT_COLUMNS)
-    if raw is None or raw.empty or not np.isfinite(spot) or spot <= 0:
-        return empty
-
-    df = raw.copy()
-    vol = df["volume"].astype(float)
-    oi = df["open_interest"].astype(float)
-    if weight_mode == WEIGHT_VOL_OI:
-        df["weight"] = vol * oi
-    elif weight_mode == WEIGHT_VOLUME:
-        df["weight"] = vol
-    elif weight_mode == WEIGHT_OI:
-        df["weight"] = oi
-    else:
-        raise ValueError(f"weight_mode inválido: {weight_mode!r}")
-
-    df = df[((df["strike"] / spot - 1.0).abs() <= window_pct)].reset_index(drop=True)
-    if df.empty:
-        return empty
-
-    df["T"] = np.maximum(df["dte"].astype(float) / 365.0, 0.001)
-    is_call = (df["type"] == "call").to_numpy()
-    iv = df["iv"].to_numpy(float)
-    lp = df["last_price"].to_numpy(float)
-
-    # IV zerada/ínfima: recalcula pelo último preço negociado
-    miss = iv < IV_MIN
-    if miss.any():
-        est = _iv_from_price(spot, df["strike"].to_numpy(float), df["T"].to_numpy(float), r, lp, is_call)
-        use = miss & np.isfinite(est) & (est >= IV_MIN) & (est <= IV_MAX_FIX) & (lp > 0)
-        iv = np.where(use, est, np.where(miss, 0.0, iv))
-    df["iv"] = iv
-
-    df = df[(df["open_interest"] >= min_oi) & (df["weight"] > 0) & (df["iv"] > IV_MIN)].reset_index(drop=True)
-    if df.empty:
-        return empty
-
-    df["sign"] = np.where(df["type"] == "call", 1.0, -1.0)
-    g = _greeks(df, spot, r)
-    df["gamma"], df["gex"], df["dex"] = g["gamma"], g["gex"], g["dex"]
-    return df
-
-
-def zero_gamma_level(df: pd.DataFrame, spot: float, r: float = DEFAULT_RATE) -> float:
-    """Spot em que o GEX total, recalculado para spots hipotéticos, cruza zero (cruzamento mais próximo do spot)."""
-    if df.empty:
-        return float("nan")
-    fs = ZERO_GAMMA_GRID
-    tot = np.array([_greeks(df, spot * f, r)["gex"].sum() for f in fs])
-    cand = [i for i in range(1, len(fs)) if tot[i - 1] * tot[i] < 0]
-    if not cand:
-        return float("nan")
-    i = min(cand, key=lambda j: abs(fs[j] - 1))
-    f = fs[i - 1] + (fs[i] - fs[i - 1]) * (-tot[i - 1] / (tot[i] - tot[i - 1]))
-    return float(round(spot * f, 2))
-
-
-def summarize_gex(df: pd.DataFrame, spot: float, r: float = DEFAULT_RATE) -> Dict[str, Any]:
-    """Agrega por strike e extrai totais, walls, gamma flip e zero gamma."""
-    out: Dict[str, Any] = {
-        "gex_total": 0.0, "net_gex": 0.0, "call_gex": 0.0, "put_gex": 0.0,
-        "net_dex": 0.0, "call_dex": 0.0, "put_dex": 0.0,
-        "call_wall": float("nan"), "call_wall_gex": 0.0,
-        "put_wall": float("nan"), "put_wall_gex": 0.0,
-        "gamma_flip": float("nan"), "zero_gamma": float("nan"),
-        "by_strike": pd.DataFrame(columns=["call", "put", "net", "dex"]),
-        "n_contracts": 0,
-    }
-    if df.empty:
-        return out
-
-    by = (
-        df.pivot_table(index="strike", columns="type", values="gex", aggfunc="sum", fill_value=0.0)
-        .reindex(columns=["call", "put"], fill_value=0.0)
-        .sort_index()
-    )
-    by["net"] = by["call"] + by["put"]
-    by["dex"] = df.groupby("strike")["dex"].sum().reindex(by.index).fillna(0.0)
-
-    isc = df["type"] == "call"
-    out["call_gex"] = float(by["call"].sum())            # positivo
-    out["put_gex"] = float(by["put"].sum())              # negativo (puts com sinal −)
-    out["net_gex"] = out["call_gex"] + out["put_gex"]
-    out["gex_total"] = out["net_gex"]
-    out["call_dex"] = float(df["dex"][isc].sum())
-    out["put_dex"] = float(df["dex"][~isc].sum())
-    out["net_dex"] = float(df["dex"].sum())
-    out["by_strike"] = by
-    out["n_contracts"] = int(len(df))
-
-    if (by["call"] > 0).any():
-        out["call_wall"] = float(by["call"].idxmax())
-        out["call_wall_gex"] = float(by["call"].max())
-    if (by["put"] < 0).any():
-        out["put_wall"] = float(by["put"].idxmin())
-        out["put_wall_gex"] = float(by["put"].min())
-
-    k, g = by.index.to_numpy(float), by["net"].to_numpy()
-    out["gamma_flip"] = next((float(k[i + 1]) for i in range(len(g) - 1) if g[i] * g[i + 1] < 0), float("nan"))
-    out["zero_gamma"] = zero_gamma_level(df, spot, r)
-    return out
-
-
-def gex_regime(total: float) -> str:
-    if not np.isfinite(total) or total == 0:
-        return "SEM DADOS"
-    return "GEX POSITIVO (estabiliza)" if total > 0 else "GEX NEGATIVO (amplifica)"
-
-
-# ---------------------------------------------------------------------------
-# Coleta (yfinance)
-# ---------------------------------------------------------------------------
-def get_spot(tk, prepost: bool = True) -> float:
-    """Busca o preço mais recente evitando ficar preso no fechamento diário anterior."""
-    for key in ("last_price", "regularMarketPrice"):
-        try:
-            p = tk.fast_info.get(key)
-            if p is not None and np.isfinite(p) and float(p) > 0:
-                return float(p)
-        except Exception:
-            pass
-
-    for period, interval in (("1d", "1m"), ("5d", "5m"), ("5d", "1d")):
-        try:
-            hist = tk.history(period=period, interval=interval, prepost=prepost)
-            if hist is not None and not hist.empty and "Close" in hist:
-                closes = pd.to_numeric(hist["Close"], errors="coerce").dropna()
-                if not closes.empty and float(closes.iloc[-1]) > 0:
-                    return float(closes.iloc[-1])
-        except Exception:
-            continue
-
-    raise ValueError("sem preço spot")
-
-
-def _expiry_close(exp: str) -> pd.Timestamp:
-    return pd.Timestamp(f"{exp} {MARKET_CLOSE_HHMM}", tz=NY_TZ)
-
-
-def select_expirations(options: Sequence[str], now: pd.Timestamp, n: int) -> list:
-    """Os `n` primeiros vencimentos cujo fechamento (16:00 ET) ainda não passou."""
-    alive = [e for e in options if _expiry_close(e) > now]
-    return alive[: max(1, n)]
-
-
-def fetch_raw_chain(tk, expirations: Sequence[str], now: pd.Timestamp) -> pd.DataFrame:
-    today = now.date()
+    """Limpa calls+puts de um vencimento. Retorna colunas:
+    strike, is_call, iv, volume, oi."""
     frames = []
-    for exp in expirations:
-        dte = (date.fromisoformat(exp) - today).days
-        if dte > MAX_DTE:
+    for is_call, df in ((True, calls), (False, puts)):
+        if df is None or df.empty:
             continue
-        try:
-            chain = tk.option_chain(exp)
-        except Exception as exc:
-            log.warning("falha ao buscar cadeia %s: %s", exp, exc)
+        d = df.copy()
+        for c in _NUM_COLS:
+            if c not in d.columns:
+                d[c] = np.nan
+            d[c] = pd.to_numeric(d[c], errors="coerce")
+        d["volume"] = d["volume"].fillna(0.0)
+        d["openInterest"] = d["openInterest"].fillna(0.0)
+        d = d[d["strike"].notna() & (d["strike"] > 0)]
+        d = d[(d["strike"] / spot).between(1 - window_pct, 1 + window_pct)]
+        d = d[(d["bid"].fillna(0) > 0) | (d["ask"].fillna(0) > 0)]   # sem cotação = fora
+        if d.empty:
             continue
-        for opt_type, side in (("call", chain.calls), ("put", chain.puts)):
-            if side is None or side.empty:
-                continue
-            num = lambda c: pd.to_numeric(side.get(c), errors="coerce")
-            f = pd.DataFrame({
-                "expiration": exp,
-                "type": opt_type,
-                "strike": num("strike"),
-                "iv": num("impliedVolatility").fillna(0.0),
-                "volume": num("volume").fillna(0.0),
-                "open_interest": num("openInterest").fillna(0.0),
-                "last_price": num("lastPrice").fillna(0.0),
-                "dte": dte,
-            })
-            frames.append(f.dropna(subset=["strike"]))
+
+        two_sided = (d["bid"] > 0) & (d["ask"] >= d["bid"])
+        mid = ((d["bid"] + d["ask"]) / 2.0).where(two_sided)
+        iv_mid = implied_vol(
+            mid.to_numpy(dtype=float), spot, d["strike"].to_numpy(dtype=float),
+            T, r, q, np.full(len(d), is_call),
+        )
+        iv_yahoo = d["impliedVolatility"].where(d["impliedVolatility"].between(MIN_IV, MAX_IV))
+        iv = pd.Series(iv_mid, index=d.index).fillna(iv_yahoo)
+
+        out = pd.DataFrame({
+            "strike": d["strike"].astype(float),
+            "is_call": is_call,
+            "iv": iv,
+            "volume": d["volume"].astype(float),
+            "oi": d["openInterest"].astype(float),
+        }).dropna(subset=["iv"])
+        frames.append(out)
+
     if not frames:
-        return pd.DataFrame(columns=RAW_COLUMNS)
+        return pd.DataFrame(columns=["strike", "is_call", "iv", "volume", "oi"])
     return pd.concat(frames, ignore_index=True)
 
 
-def _empty_result(symbol: str, error: Optional[str] = None, spot: float = float("nan")) -> Dict[str, Any]:
-    res = summarize_gex(pd.DataFrame(), spot)
-    res.update({"ticker": symbol, "spot": spot, "expirations": [], "error": error})
-    return res
+# ----------------------------------------------------------------------------
+# Agregação
+# ----------------------------------------------------------------------------
+def zero_gamma_from_profile(grid: np.ndarray, prof: np.ndarray, spot: float) -> float:
+    """Cruzamento de sinal mais próximo do spot, com interpolação linear."""
+    s = np.sign(prof)
+    idx = np.where(s[:-1] * s[1:] < 0)[0]
+    if len(idx) == 0:
+        return float("nan")
+    i = idx[np.argmin(np.abs(grid[idx] - spot))]
+    return float(grid[i] - prof[i] * (grid[i + 1] - grid[i]) / (prof[i + 1] - prof[i]))
 
 
-def calculate_asset_gex(
+def aggregate(contracts: pd.DataFrame, spot: float, r: float, q: float, window_pct: float) -> dict:
+    """contracts: strike, is_call, iv, w (peso bruto), T, exp. Retorna métricas de GEX."""
+    K = contracts["strike"].to_numpy(dtype=float)
+    iv = contracts["iv"].to_numpy(dtype=float)
+    T = contracts["T"].to_numpy(dtype=float)
+    sign = np.where(contracts["is_call"].to_numpy(dtype=bool), 1.0, -1.0)
+    sw = sign * contracts["w"].to_numpy(dtype=float) * 100.0   # contratos -> ações
+
+    gex_c = bsm_gamma(spot, K, T, iv, r, q) * sw * spot ** 2 * 0.01
+    tab = contracts.assign(gex=gex_c)
+
+    by_strike = (
+        tab.assign(side=np.where(tab["is_call"], "call", "put"))
+        .pivot_table(index="strike", columns="side", values="gex", aggfunc="sum", fill_value=0.0)
+        .reindex(columns=["call", "put"], fill_value=0.0)
+        .sort_index()
+    )
+    by_expiry = tab.groupby("exp")["gex"].sum().to_dict()
+
+    calls_up = by_strike.loc[by_strike.index >= spot, "call"]
+    puts_dn = by_strike.loc[by_strike.index <= spot, "put"]
+    call_wall = float(calls_up.idxmax()) if (not calls_up.empty and calls_up.max() > 0) else float("nan")
+    put_wall = float(puts_dn.idxmin()) if (not puts_dn.empty and puts_dn.min() < 0) else float("nan")
+
+    # Varredura de spot: recalcula o gamma de todos os contratos em cada ponto da grade
+    w = max(window_pct, 0.02)
+    grid = np.linspace(spot * (1 - w), spot * (1 + w), GRID_POINTS)
+    S = grid[:, None]
+    prof = (bsm_gamma(S, K[None, :], T[None, :], iv[None, :], r, q) * sw[None, :] * S ** 2 * 0.01).sum(axis=1)
+    zg = zero_gamma_from_profile(grid, prof, spot)
+
+    return {
+        "by_strike": by_strike,
+        "by_expiry": {k: float(v) for k, v in by_expiry.items()},
+        "call_wall": call_wall,
+        "put_wall": put_wall,
+        "zero_gamma": zg,
+        "gex_total": float(gex_c.sum()),
+        "profile": pd.DataFrame({"spot": grid, "gex": prof}),
+    }
+
+
+# ----------------------------------------------------------------------------
+# Download + cálculo por símbolo
+# ----------------------------------------------------------------------------
+def _empty(symbol: str, error: str = "") -> dict:
+    return {
+        "symbol": symbol, "spot": float("nan"),
+        "call_wall": float("nan"), "put_wall": float("nan"), "zero_gamma": float("nan"),
+        "gex_total": 0.0, "by_strike": pd.DataFrame(columns=["call", "put"]),
+        "expirations": [], "n_contracts": 0, "error": error,
+        "by_expiry": {}, "profile": pd.DataFrame(columns=["spot", "gex"]),
+        "weight_used": "", "dte_days": float("nan"),
+    }
+
+
+def _open_expirations(options: Tuple[str, ...], now_ny: pd.Timestamp) -> List[str]:
+    out = []
+    for e in options:
+        if pd.Timestamp(e).tz_localize(TZ_NY) + pd.Timedelta(hours=16) > now_ny:
+            out.append(e)
+    return out
+
+
+def _fetch_chain(tk: yf.Ticker, exp: str):
+    ch = tk.option_chain(exp)
+    return exp, ch.calls, ch.puts
+
+
+def calculate_one(
     symbol: str,
     r: float = DEFAULT_RATE,
     max_expirations: int = 1,
-    weight_mode: str = WEIGHT_VOL_OI,
-    window_pct: float = DEFAULT_WINDOW_PCT,
-    min_oi: int = DEFAULT_MIN_OI,
-    now: Optional[pd.Timestamp] = None,
-    spot_override: Optional[float] = None,
-    prepost: bool = True,
-) -> Dict[str, Any]:
-    """Pipeline completo para um ativo. Retorna um dict simples (seguro p/ cache)."""
-    import yfinance as yf
-
-    now = now or pd.Timestamp.now(tz=NY_TZ)
-    tk = yf.Ticker(symbol)
-
-    if spot_override is not None and np.isfinite(spot_override) and spot_override > 0:
-        spot = float(spot_override)
-    else:
-        try:
-            spot = get_spot(tk, prepost=prepost)
-        except Exception as exc:
-            return _empty_result(symbol, f"spot indisponível: {exc}")
-
+    weight_mode: str = WEIGHT_VOLUME,
+    window_pct: float = 0.10,
+    pool: Optional[ThreadPoolExecutor] = None,
+) -> dict:
+    res = _empty(symbol)
     try:
-        options = tk.options
-        if not options:
-            return _empty_result(symbol, "sem cadeia de opções", spot)
-        exps = select_expirations(options, now, max_expirations)
+        tk = yf.Ticker(symbol)
+        now_ny = pd.Timestamp.now(tz=TZ_NY)
+        exps = _open_expirations(tuple(tk.options or ()), now_ny)[: max(1, int(max_expirations))]
         if not exps:
-            return _empty_result(symbol, "sem vencimentos ativos", spot)
+            res["error"] = "sem vencimentos disponíveis"
+            return res
+        spot = _get_spot(tk)
+        if not np.isfinite(spot) or spot <= 0:
+            res["error"] = "spot indisponível"
+            return res
 
-        raw = fetch_raw_chain(tk, exps, now)
-        df = compute_gex_frame(raw, spot, r, weight_mode, window_pct, min_oi)
-        res = summarize_gex(df, spot, r)
-        res.update({"ticker": symbol, "spot": spot, "expirations": exps, "error": None})
-        if df.empty:
-            res["error"] = f"sem contratos com OI ≥ {min_oi}, peso > 0 e IV válida (mercado fechado ou sem volume)"
+        own_pool = pool is None
+        ex = pool or ThreadPoolExecutor(max_workers=MAX_WORKERS)
+        try:
+            chains = list(ex.map(lambda e: _fetch_chain(tk, e), exps))
+        finally:
+            if own_pool:
+                ex.shutdown(wait=False)
+
+        q = DIVIDEND_YIELD.get(symbol, 0.0)
+        pieces = []
+        for exp, calls, puts in chains:
+            T = years_to_close(exp, now_ny)
+            d = prepare_expiry(calls, puts, spot, T, r, q, window_pct)
+            if d.empty:
+                continue
+            d["T"] = T
+            d["exp"] = exp
+            pieces.append(d)
+        if not pieces:
+            res.update(spot=spot, error="cadeia vazia após filtros (sem cotação/IV válida)")
+            return res
+
+        contracts = pd.concat(pieces, ignore_index=True)
+        notes = []
+        weight_used = WEIGHT_OI if weight_mode == WEIGHT_OI else WEIGHT_VOLUME
+        if weight_used == WEIGHT_VOLUME and contracts["volume"].sum() <= 0:
+            weight_used = WEIGHT_OI
+            notes.append("volume zerado; usando Open Interest")
+        contracts["w"] = contracts["volume"] if weight_used == WEIGHT_VOLUME else contracts["oi"]
+        contracts = contracts[contracts["w"] > 0]
+        if contracts.empty:
+            res.update(spot=spot, expirations=exps, error="sem volume/OI nos strikes da janela")
+            return res
+
+        agg = aggregate(contracts, spot, r, q, window_pct)
+        used = sorted(contracts["exp"].unique())
+        first = pd.Timestamp(used[0]).tz_localize(TZ_NY) + pd.Timedelta(hours=16)
+        dte = max((first - now_ny).total_seconds() / 86400.0, 0.0)
+        if dte > 1.5:
+            notes.append(f"vencimento mais próximo é {used[0]} (não é 0DTE)")
+
+        res.update(agg)
+        res.update(
+            spot=spot, expirations=used, n_contracts=int(len(contracts)),
+            weight_used=weight_used, dte_days=float(dte),
+            error=" / ".join(notes),
+        )
         return res
     except Exception as exc:
-        log.exception("erro calculando GEX de %s", symbol)
-        return _empty_result(symbol, str(exc), spot)
+        res["error"] = f"{type(exc).__name__}: {exc}"[:160]
+        return res
 
 
-def calculate_many(symbols: Sequence[str], max_workers: int = 4, **kwargs: Any) -> Dict[str, Dict[str, Any]]:
-    """Calcula vários ativos em paralelo, preservando a ordem de `symbols`."""
+def calculate_many(
+    symbols: List[str],
+    r: float = DEFAULT_RATE,
+    max_expirations: int = 1,
+    weight_mode: str = WEIGHT_VOLUME,
+    window_pct: float = 0.10,
+) -> Dict[str, dict]:
+    """Calcula vários símbolos em paralelo. Preserva a ordem de `symbols`."""
+    symbols = list(dict.fromkeys(symbols))
     if not symbols:
         return {}
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(symbols))) as pool:
-        results = list(pool.map(lambda s: calculate_asset_gex(s, **kwargs), symbols))
-    return dict(zip(symbols, results))
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as outer, \
+            ThreadPoolExecutor(max_workers=MAX_WORKERS) as inner:
+        futs = {
+            s: outer.submit(calculate_one, s, r, max_expirations, weight_mode, window_pct, inner)
+            for s in symbols
+        }
+        return {s: f.result() for s, f in futs.items()}
