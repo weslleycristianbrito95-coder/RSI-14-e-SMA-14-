@@ -10,6 +10,10 @@ Placar estatístico (cards, placar 0-100 e RSS): considera SOMENTE ativos "ao vi
 isto é, cuja última barra de 1 minuto do Yahoo tem no máximo MAX_DATA_DELAY_MIN de atraso.
 Ativos com mercado fechado (ou feed atrasado) continuam na tabela/gráficos, mas ficam fora do placar.
 
+O placar 0-100 é a média simples de 8 breadths: RSI vs média (15m), preço vs EMA8 (30m),
+preço vs VWAP RTH (1m), Z-Score de retorno (20d), BOP vs 0 (5m), RSI vs 50 (5m),
+BOP vs EMA20 (5m) e RSI vs EMA20 (15m). O RSS usa apenas os Z-Scores.
+
 Executar:  streamlit run app.py
 """
 from datetime import datetime, time
@@ -347,13 +351,33 @@ def calculate_unweighted_rss(detail_df: pd.DataFrame) -> Tuple[float, str, str]:
     return rss_eq, regime, color
 
 
+def _center_out_order(detail_df: pd.DataFrame) -> List[str]:
+    """Ordena os ativos do centro para as bordas: maior |Z| direcional no centro,
+    menores nas pontas (alternando direita/esquerda)."""
+    ranked = (
+        detail_df.assign(_abs=detail_df["s_i * Z_i"].abs())
+        .sort_values("_abs", ascending=False)["Ativo"]
+        .tolist()
+    )
+    order: List[str] = []
+    for k, name in enumerate(ranked):
+        if k == 0:
+            order.append(name)
+        elif k % 2 == 1:
+            order.append(name)      # vai para a direita
+        else:
+            order.insert(0, name)   # vai para a esquerda
+    return order
+
+
 def build_rss_contribution_figure(
     detail_df: pd.DataFrame, value_col: str = "Contrib. Pond."
 ) -> go.Figure:
-    """Gráfico horizontal com TODOS os ativos do RSS_t, ordenados por contribuição.
+    """Barras verticais (ativos no eixo X), com os maiores |Z| no centro.
+    Altura da barra = contribuição ao RSS (`value_col`); rótulo = somente o Z direcional (s_i·Z_i).
     `value_col`: "Contrib. Pond." (ponderado) ou "Contrib. s/ Pond." (sem ponderação)."""
-    ordered = detail_df.sort_values(value_col, ascending=True)
-    n_assets = len(ordered)
+    names = _center_out_order(detail_df)
+    ordered = detail_df.set_index("Ativo").loc[names].reset_index()
     axis_title = (
         "Contribuição Ponderada para RSS_t"
         if value_col == "Contrib. Pond."
@@ -363,47 +387,38 @@ def build_rss_contribution_figure(
     colors = [UP if v >= 0 else DOWN for v in ordered[value_col]]
     fig = go.Figure(
         go.Bar(
-            x=ordered[value_col],
-            y=ordered["Ativo"],
-            orientation="h",
+            x=ordered["Ativo"],
+            y=ordered[value_col],
             marker=dict(color=colors),
-            text=[
-                f"{c:+.4f}  ·  Z {z:+.2f}"
-                for c, z in zip(ordered[value_col], ordered["s_i * Z_i"])
-            ],
+            text=[f"{z:+.2f}" for z in ordered["s_i * Z_i"]],
             textposition="outside",
             cliponaxis=False,
             customdata=np.column_stack([
                 ordered["s_i * Z_i"], ordered["Z_raw"], ordered["w_i"],
             ]),
             hovertemplate=(
-                "<b>%{y}</b><br>"
-                "Contribuição RSS: %{x:+.4f}<br>"
+                "<b>%{x}</b><br>"
+                "Contribuição RSS: %{y:+.4f}<br>"
                 "Z direcional (s_i·Z): %{customdata[0]:+.2f}<br>"
                 "Z bruto: %{customdata[1]:+.2f}<br>"
                 "Peso w_i: %{customdata[2]:.2f}<extra></extra>"
             ),
         )
     )
-    fig.add_vline(x=0, line_width=1, line_dash="dash", line_color="rgba(255,255,255,0.25)")
+    fig.add_hline(y=0, line_width=1, line_dash="dash", line_color="rgba(255,255,255,0.25)")
     fig.update_layout(
-        height=max(320, 22 * n_assets + 70),
+        height=430,
         template="plotly_dark",
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(255,255,255,0.02)",
-        margin=dict(l=10, r=120, t=24, b=10),
-        xaxis=dict(title=axis_title, gridcolor="rgba(255,255,255,0.06)"),
-        yaxis=dict(
-            title="",
-            type="category",
-            categoryorder="array",
-            categoryarray=list(ordered["Ativo"]),
-            tickmode="array",
-            tickvals=list(ordered["Ativo"]),
-            ticktext=list(ordered["Ativo"]),
-            tickfont=dict(size=10),
+        margin=dict(l=10, r=10, t=30, b=10),
+        xaxis=dict(
+            title="", type="category", categoryorder="array", categoryarray=names,
+            tickangle=-45, tickfont=dict(size=10),
         ),
+        yaxis=dict(title=axis_title, gridcolor="rgba(255,255,255,0.06)"),
         font=dict(size=11),
+        showlegend=False,
     )
     return fig
 
@@ -778,6 +793,11 @@ def render_summary_panel(
         pcts.append(vwap_up / (vwap_up + vwap_down) * 100.0)
     if z_pos + z_neg:
         pcts.append(z_pos / (z_pos + z_neg) * 100.0)
+    # BOP/RSI (5m) e EMA20 do RSI (15m): agora também entram no placar 0-100
+    for key in ("bop0", "rsi50", "bop_ema", "rsi_ema"):
+        up, down = new_counts[key]
+        if up + down:
+            pcts.append(up / (up + down) * 100.0)
 
     score = float(np.mean(pcts)) if pcts else 50.0
     verdict, vcolor = _verdict(score)
@@ -823,7 +843,7 @@ def render_summary_panel(
         unsafe_allow_html=True,
     )
 
-    # Cards de BOP / RSI (não entram no placar 0-100 nem no RSS)
+    # Cards de BOP / RSI (entram no placar 0-100, não entram no RSS)
     st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
     n1, n2, n3, n4 = st.columns(4)
     cards = [
@@ -1108,28 +1128,26 @@ def render_dashboard(
     st.caption(
         f"Placar e RSS usam apenas ativos ao vivo (última barra de 1m com ≤ {max_delay:g} min de atraso): "
         f"{live_total} de {total} ativos no momento. "
-        "Os cards de BOP/RSI (5m) e EMA20 do RSI (15m) também contam só ativos ao vivo, "
-        "mas não entram no placar 0–100 nem no RSS."
+        "O placar 0–100 é a média simples de 8 breadths (RSI vs média 15m, EMA 8 30m, VWAP, Z-Score, "
+        "BOP vs 0, RSI 5m vs 50, BOP vs EMA20, RSI vs EMA20 15m); os cards de BOP/RSI não entram no RSS."
     )
 
     if not rss_detail_df.empty:
         with st.expander("Detalhe e Contribuição do Risk Sentiment Score (RSS_t)"):
-            col_chart, col_tbl = st.columns([1.15, 1.0])
-            with col_chart:
-                chart_mode = st.radio(
-                    "Visualização do gráfico",
-                    options=["Ponderado", "Sem ponderação"],
-                    horizontal=True,
-                    key="rss_chart_mode",
-                )
-                chart_col = "Contrib. Pond." if chart_mode == "Ponderado" else "Contrib. s/ Pond."
-                stretch(
-                    st.plotly_chart,
-                    build_rss_contribution_figure(rss_detail_df, chart_col),
-                    key="chart_rss_contrib",
-                    config={"displayModeBar": False},
-                )
-            with col_tbl:
+            chart_mode = st.radio(
+                "Visualização do gráfico",
+                options=["Ponderado", "Sem ponderação"],
+                horizontal=True,
+                key="rss_chart_mode",
+            )
+            chart_col = "Contrib. Pond." if chart_mode == "Ponderado" else "Contrib. s/ Pond."
+            stretch(
+                st.plotly_chart,
+                build_rss_contribution_figure(rss_detail_df, chart_col),
+                key="chart_rss_contrib",
+                config={"displayModeBar": False},
+            )
+            if st.toggle("Mostrar tabela de detalhe", value=False, key="rss_show_table"):
                 stretch(
                     st.dataframe,
                     rss_detail_df.style.format({
