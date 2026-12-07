@@ -352,28 +352,33 @@ def calculate_unweighted_rss(detail_df: pd.DataFrame) -> Tuple[float, str, str]:
 
 
 def _center_out_order(detail_df: pd.DataFrame) -> List[str]:
-    """Ordena os ativos do centro para as bordas: maior |Z| direcional no centro,
-    menores nas pontas (alternando direita/esquerda)."""
-    ranked = (
-        detail_df.assign(_abs=detail_df["s_i * Z_i"].abs())
-        .sort_values("_abs", ascending=False)["Ativo"]
+    """Agrupa escoras negativas à esquerda e positivas à direita.
+
+    Em cada lado, ordena da maior magnitude direcional para a menor.
+    Valores exatamente iguais a zero ficam entre os dois grupos.
+    """
+    negatives = (
+        detail_df.loc[detail_df["s_i * Z_i"] < 0]
+        .sort_values("s_i * Z_i", ascending=True)["Ativo"]
         .tolist()
     )
-    order: List[str] = []
-    for k, name in enumerate(ranked):
-        if k == 0:
-            order.append(name)
-        elif k % 2 == 1:
-            order.append(name)      # vai para a direita
-        else:
-            order.insert(0, name)   # vai para a esquerda
-    return order
+    zeros = (
+        detail_df.loc[detail_df["s_i * Z_i"] == 0, "Ativo"]
+        .tolist()
+    )
+    positives = (
+        detail_df.loc[detail_df["s_i * Z_i"] > 0]
+        .sort_values("s_i * Z_i", ascending=False)["Ativo"]
+        .tolist()
+    )
+    return negatives + zeros + positives
 
 
 def build_rss_contribution_figure(
     detail_df: pd.DataFrame, value_col: str = "Contrib. Pond."
 ) -> go.Figure:
-    """Barras verticais (ativos no eixo X), com os maiores |Z| no centro.
+    """Barras verticais: negativos à esquerda e positivos à direita.
+    Em cada grupo, maior magnitude direcional primeiro.
     Altura da barra = contribuição ao RSS (`value_col`); rótulo = somente o Z direcional (s_i·Z_i).
     `value_col`: "Contrib. Pond." (ponderado) ou "Contrib. s/ Pond." (sem ponderação)."""
     names = _center_out_order(detail_df)
