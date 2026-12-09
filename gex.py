@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -58,6 +58,8 @@ def today_ny() -> date:
 
 
 def tag_of(dte: int) -> str:
+    if dte < 0:
+        return "EXPIRED"
     return "0DTE" if dte <= 2 else "WEEKLY" if dte <= 7 else "MONTHLY" if dte <= 120 else "OTHER"
 
 
@@ -93,7 +95,8 @@ def opex_dates(today: date) -> Tuple[date, date]:
 # ----------------------------------------------------------------------------
 def _bs_px(S, K, T, r, sig, call):
     sq = np.sqrt(T)
-    d1 = (np.log(S / K) + (r + 0.5 * sig ** 2) * T) / (sig * sq)
+    denom = np.maximum(sig * sq, 1e-12)
+    d1 = (np.log(S / K) + (r + 0.5 * sig ** 2) * T) / denom
     d2 = d1 - sig * sq
     return np.where(
         call,
@@ -105,23 +108,28 @@ def _bs_px(S, K, T, r, sig, call):
 def _iv_from_price(S, K, T, r, px, call) -> np.ndarray:
     """IV por bisseção a partir do último preço negociado. NaN fora dos limites do BSM."""
     n = len(K)
+    if n == 0:
+        return np.empty(0, dtype=float)
     lo, hi = np.full(n, 0.01), np.full(n, 3.0)
     for _ in range(40):
-        mid = (lo + hi) / 2
+        mid = (lo + hi) / 2.0
         up = _bs_px(S, K, T, r, mid, call) < px
         lo, hi = np.where(up, mid, lo), np.where(up, hi, mid)
-    ok = (px > _bs_px(S, K, T, r, np.full(n, 0.01), call) + 1e-6) & (px < _bs_px(S, K, T, r, np.full(n, 3.0), call))
-    return np.where(ok, (lo + hi) / 2, np.nan)
+    px_lo = _bs_px(S, K, T, r, np.full(n, 0.01), call)
+    px_hi = _bs_px(S, K, T, r, np.full(n, 3.0), call)
+    ok = np.isfinite(px) & (px > px_lo + 1e-6) & (px < px_hi)
+    return np.where(ok, 0.5 * (lo + hi), np.nan)
 
 
 def greeks(df: pd.DataFrame, S, r: float) -> Dict[str, np.ndarray]:
     """GEX / DEX / Vanna / Charm por contrato, em US$ milhões (mesmas fórmulas do engine)."""
     T = np.maximum(df["dte"].to_numpy(float) / 365.0, 0.001)
-    sig = df["iv"].to_numpy(float)
+    sig = np.maximum(df["iv"].to_numpy(float), 1e-6)
     K = df["K"].to_numpy(float)
     sq = np.sqrt(T)
-    d1 = (np.log(S / K) + (r + 0.5 * sig ** 2) * T) / (sig * sq)
-    d2 = d1 - sig * sq
+    denom = sig * sq
+    d1 = (np.log(S / K) + (r + 0.5 * sig ** 2) * T) / denom
+    d2 = d1 - denom
     pdf = np.exp(-0.5 * d1 ** 2) / SQRT_2PI
     call = df["type"].to_numpy() == "call"
     sgn = np.where(call, 1.0, -1.0)
@@ -129,19 +137,20 @@ def greeks(df: pd.DataFrame, S, r: float) -> Dict[str, np.ndarray]:
     ok = (sig >= VANNA_IV_MIN) & (sig <= VANNA_IV_MAX)
     delta = np.where(call, _ndtr(d1), _ndtr(d1) - 1.0)
     return {
-        "gex": sgn * pdf / (S * sig * sq) * S ** 2 * k,
+        "gex": sgn * pdf / (S * denom) * S ** 2 * k,
         "dex": delta * S * k,
         "vex": np.where(ok, sgn * (-pdf * d2 / sig) * S * k * 0.01, 0.0),
-        "charm": sgn * (-pdf * (2 * r * T - d2 * sig * sq) / (2 * T * sig * sq) / 365.0) * S * k,
+        "charm": sgn * (-pdf * (2 * r * T - d2 * denom) / (2 * T * denom) / 365.0) * S * k,
     }
 
 
 def enrich(df: pd.DataFrame, r: float) -> pd.DataFrame:
-    g = greeks(df, df["S"].to_numpy(float), r)
+    out = df.copy()
+    g = greeks(out, out["S"].to_numpy(float), r)
     for c, v in g.items():
-        df[c] = v
-    df["strike"] = (np.round(df["K"] * df["factor"] / 10.0) * 10).astype(int)
-    return df
+        out[c] = v
+    out["strike"] = (np.round(out["K"] * out["factor"] / 10.0) * 10).astype(int)
+    return out
 
 
 def zero_gamma(df: pd.DataFrame, nq: float, r: float) -> Optional[float]:
@@ -154,8 +163,9 @@ def zero_gamma(df: pd.DataFrame, nq: float, r: float) -> Optional[float]:
     cand = [i for i in range(1, len(fs)) if tot[i - 1] * tot[i] < 0]
     if not cand:
         return None
-    i = min(cand, key=lambda j: abs(fs[j] - 1))
-    return float(round(nq * (fs[i - 1] + (fs[i] - fs[i - 1]) * (-tot[i - 1] / (tot[i] - tot[i - 1]))), 0))
+    i = min(cand, key=lambda j: abs(fs[j] - 1.0))
+    f_cross = fs[i - 1] + (fs[i] - fs[i - 1]) * (-tot[i - 1] / (tot[i] - tot[i - 1]))
+    return float(round(nq * f_cross, 0))
 
 
 # ----------------------------------------------------------------------------
@@ -197,7 +207,7 @@ def _load_source(
         try:
             a = yf.Ticker(t)
             sp = _spot_of(a)
-            ex = list(a.options)
+            ex = sorted(set(a.options))
             if sp > 0 and ex:
                 asset, spot, exps = a, sp, ex
                 break
@@ -210,7 +220,10 @@ def _load_source(
     front = min(exps, key=lambda e: abs((date.fromisoformat(e) - venc).days))
     main = exps[:max_exp]
     extra = [e for e in exps if e not in main and today <= date.fromisoformat(e) <= mo]
-    todo = [e for e in main + extra if tag_of((date.fromisoformat(e) - today).days) != "OTHER"]
+    todo = [
+        e for e in main + extra
+        if (dte := (date.fromisoformat(e) - today).days) >= 0 and tag_of(dte) != "OTHER"
+    ]
 
     def fetch(e):
         try:
@@ -218,40 +231,57 @@ def _load_source(
         except Exception:
             return e, None
 
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        chains = list(ex.map(fetch, todo))
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        chains = list(pool.map(fetch, todo))
 
     factor = nq / spot if use_f else 1.0
-    lo, hi = spot * (1 - strike_range), spot * (1 + strike_range)
+    lo, hi = spot * (1.0 - strike_range), spot * (1.0 + strike_range)
     rows = []
     for e, ch in chains:
         if ch is None:
             continue
         dte = (date.fromisoformat(e) - today).days
+        if dte < 0:
+            continue
         for x, typ in ((ch.calls, "call"), (ch.puts, "put")):
-            x = x[(x["strike"] >= lo) & (x["strike"] <= hi)]
-            if x.empty:
+            sub = x[(x["strike"] >= lo) & (x["strike"] <= hi)]
+            if sub.empty:
                 continue
-            oi = pd.to_numeric(x["openInterest"], errors="coerce").fillna(0)
-            iv = pd.to_numeric(x["impliedVolatility"], errors="coerce").fillna(0)
-            lp = pd.to_numeric(x["lastPrice"], errors="coerce").fillna(0)
-            miss = (iv < 0.05).to_numpy()
+            strikes = pd.to_numeric(sub["strike"], errors="coerce").to_numpy(float)
+            oi_arr = pd.to_numeric(sub["openInterest"], errors="coerce").fillna(0).to_numpy(float)
+            iv_arr = pd.to_numeric(sub["impliedVolatility"], errors="coerce").fillna(0).to_numpy(float)
+            lp_arr = pd.to_numeric(sub["lastPrice"], errors="coerce").fillna(0).to_numpy(float)
+
+            valid_k = np.isfinite(strikes) & (strikes > 0)
+            strikes, oi_arr, iv_arr, lp_arr = strikes[valid_k], oi_arr[valid_k], iv_arr[valid_k], lp_arr[valid_k]
+            if len(strikes) == 0:
+                continue
+
+            miss = iv_arr < 0.05
             if miss.any():
-                est = _iv_from_price(
-                    spot, x["strike"].to_numpy(float), max(dte / 365.0, 0.001), r,
-                    lp.to_numpy(float), typ == "call",
-                )
-                use = miss & np.isfinite(est) & (est >= 0.05) & (est <= 2.0) & (lp.to_numpy() > 0)
-                iv = pd.Series(np.where(use, est, np.where(miss, 0.0, iv.to_numpy())), index=iv.index)
-            m = (oi >= min_oi) & (iv > 0.05)
-            x, oi, iv = x[m], oi[m], iv[m]
-            if x.empty:
+                est = _iv_from_price(spot, strikes, max(dte / 365.0, 0.001), r, lp_arr, typ == "call")
+                use = miss & np.isfinite(est) & (est >= 0.05) & (est <= 2.0) & (lp_arr > 0)
+                iv_arr = np.where(use, est, np.where(miss, 0.0, iv_arr))
+
+            keep = (oi_arr >= min_oi) & (iv_arr > 0.05)
+            if not keep.any():
                 continue
+
             rows.append(pd.DataFrame({
-                "K": x["strike"].to_numpy(float), "type": typ, "oi": oi.astype(int).to_numpy(),
-                "iv": iv.to_numpy(float), "dte": dte, "exp": e, "front": e == front,
-                "main": e in main, "source": label, "S": spot, "mult": mult, "factor": factor,
+                "K": strikes[keep],
+                "type": typ,
+                "oi": oi_arr[keep].astype(int),
+                "iv": iv_arr[keep],
+                "dte": dte,
+                "exp": e,
+                "front": e == front,
+                "main": e in main,
+                "source": label,
+                "S": spot,
+                "mult": mult,
+                "factor": factor,
             }))
+
     df = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
     if df.empty:
         raise RuntimeError("cadeia vazia")
@@ -285,9 +315,16 @@ def load_all(
         for n, x in full.groupby("source")
     }
     return {
-        "nq": nq, "df": full, "contract": f"{label} ({venc:%m/%Y})", "wk": wk.isoformat(),
-        "mo": mo.isoformat(), "sources": list(assets), "assets": assets, "errors": errs,
-        "ts": pd.Timestamp.now(tz=TZ_NY), "rate": r,
+        "nq": nq,
+        "df": full,
+        "contract": f"{label} ({venc:%m/%Y})",
+        "wk": wk.isoformat(),
+        "mo": mo.isoformat(),
+        "sources": list(assets),
+        "assets": assets,
+        "errors": errs,
+        "ts": pd.Timestamp.now(tz=TZ_NY),
+        "rate": r,
     }
 
 
@@ -295,9 +332,14 @@ def load_all(
 # Visões
 # ----------------------------------------------------------------------------
 def aggregate(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame(columns=["strike", "gex", "oi", "dex", "vanna", "charm", "call_gex", "put_gex"])
     a = df.groupby("strike").agg(
-        gex=("gex", "sum"), oi=("oi", "sum"), dex=("dex", "sum"),
-        vanna=("vex", "sum"), charm=("charm", "sum"),
+        gex=("gex", "sum"),
+        oi=("oi", "sum"),
+        dex=("dex", "sum"),
+        vanna=("vex", "sum"),
+        charm=("charm", "sum"),
     )
     a["call_gex"] = df[df["type"] == "call"].groupby("strike")["gex"].sum()
     a["put_gex"] = df[df["type"] == "put"].groupby("strike")["gex"].sum()
@@ -308,18 +350,19 @@ def compute_view(df: pd.DataFrame) -> Tuple[pd.DataFrame, dict]:
     """Níveis como no engine: base = front month do NQ se estiver carregado; senão todos os
     vencimentos principais (os `max_exp` primeiros). Os vencimentos extras (semanal/mensal) ficam de fora."""
     main = df[df["main"]]
-    has_fm = bool((main["front"]).any())
+    has_fm = bool(main["front"].any()) if not main.empty else False
     base = main[main["front"]] if has_fm else main
     a = aggregate(base).sort_values("strike").reset_index(drop=True)
     k, g = a["strike"].to_numpy(), a["gex"].to_numpy()
     gc = g.cumsum()
     a["cumgex"] = gc
 
-    kmap = base.loc[base.groupby(["strike", "source"])["oi"].idxmax()].pivot(
-        index="strike", columns="source", values="K"
-    )
-    for n in kmap.columns:  # strike no preço do próprio ativo (QQQ, NDX) para cada nível de NQ
-        a["k_" + n] = a["strike"].map(kmap[n])
+    if not base.empty and not a.empty:
+        kmap = base.loc[base.groupby(["strike", "source"])["oi"].idxmax()].pivot(
+            index="strike", columns="source", values="K"
+        )
+        for n in kmap.columns:
+            a["k_" + n] = a["strike"].map(kmap[n])
 
     calls, puts = a[a["call_gex"] > 0], a[a["put_gex"] < 0]
     lv = {
@@ -339,15 +382,19 @@ def totals(df: pd.DataFrame, wk: str, mo: str) -> dict:
     main = df[df["main"]]
     call = main["type"] == "call"
     return {
-        "gex": float(main["gex"].sum()), "dex": float(main["dex"].sum()),
-        "vanna": float(main["vex"].sum()), "charm": float(main["charm"].sum()),
-        "gex_c": float(main.loc[call, "gex"].sum()), "gex_p": float(main.loc[~call, "gex"].sum()),
+        "gex": float(main["gex"].sum()),
+        "dex": float(main["dex"].sum()),
+        "vanna": float(main["vex"].sum()),
+        "charm": float(main["charm"].sum()),
+        "gex_c": float(main.loc[call, "gex"].sum()),
+        "gex_p": float(main.loc[~call, "gex"].sum()),
         "week": float(df.loc[df["exp"] <= wk, "gex"].sum()),
         "month": float(df.loc[df["exp"] <= mo, "gex"].sum()),
     }
 
 
-def gex_regime(gex_total: float) -> str:
+def gex_regime(gex_total: Optional[float]) -> str:
     if gex_total is None or not np.isfinite(gex_total):
         return "SEM DADOS"
     return "GAMMA LONGO (amortece)" if gex_total >= 0 else "GAMMA CURTO (acelera)"
+```[cite: 1]
