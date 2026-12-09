@@ -1,6 +1,6 @@
-"""Motor GEX/DEX/Vanna/Charm/Vega/Volga baseado no último dashboard enviado.
+"""Motor GEX/DEX/Vanna para SPY e QQQ, com cálculo separado em 0DTE e semanal.
 
-Unidades: US$ milhões; universo NQ composto por QQQ (ajustado pelo fator NQ/QQQ) e NDX.
+Unidades: US$ milhões; strikes e spots permanecem no ativo original, sem conversão para NQ.
 """
 from datetime import date, timedelta
 import time
@@ -9,8 +9,8 @@ import pandas as pd
 yf = None  # importação tardia: permite testar as fórmulas sem conexão Yahoo
 from scipy.stats import norm
 
-CONFIG = {"sources": [{"ticker":"QQQ","multiplier":100,"label":"QQQ","use_factor":True},
-                      {"ticker":"^NDX","multiplier":100,"label":"NDX","use_factor":False}],
+CONFIG = {"sources": [{"ticker":"SPY","multiplier":100,"label":"SPY","use_factor":False},
+                      {"ticker":"QQQ","multiplier":100,"label":"QQQ","use_factor":False}],
           "min_oi":50,"strike_range":0.10,"max_exp":6,"top_levels":4,"risk_free":0.05,
           "dte_weight":False,"vanna_iv_min":0.05,"vanna_iv_max":2.0}
 _CACHE={"t":0.0,"v":None}
@@ -124,21 +124,70 @@ def zero_gamma(df,nq):
     if not cand:return None
     i=min(cand,key=lambda i:abs(fs[i]-1)); return round(nq*(fs[i-1]+(fs[i]-fs[i-1])*(-tot[i-1]/(tot[i]-tot[i-1]))),0)
 
-def calculate_many(symbols=None,max_expirations=6,weight_mode=None,window_pct=None,rate=None,force=False):
+def _asset_result(full, symbol, period_label):
+    """Métricas de um ETF e de um recorte de vencimentos, sem converter strikes para NQ."""
+    if full.empty:
+        return None
+    full = full.copy()
+    full['front'] = True
+    full = enrich(full)
+    spot = float(full['S'].iloc[0])
+    view = compute_view(full, spot)
+    by = full.groupby('strike').agg(
+        gex=('gex','sum'), dex=('dex','sum'), vanna=('vex','sum'),
+        charm=('charm','sum'), vega=('vega','sum'), volga=('volga','sum'),
+        oi=('oi','sum'), iv=('iv','mean'))
+    by['call_gex'] = full[full.type=='call'].groupby('strike').gex.sum()
+    by['put_gex'] = full[full.type=='put'].groupby('strike').gex.sum()
+    by = by.fillna(0)
+    return {
+        'symbol': symbol, 'period': period_label, 'spot': spot,
+        'source': 'Yahoo Finance', 'expirations': sorted(full.exp.unique().tolist()),
+        'n_contracts': int(len(full)),
+        'totals': {c: float(full[c].sum()) for c in ['gex','dex','vex','charm','vega','volga']},
+        'gamma_flip': view['flip'], 'zero_gamma': zero_gamma(full, spot),
+        'call_wall': view['cw'], 'put_wall': view['pw'], 'extra': view['extra'],
+        'strikes': view['strikes'], 'by_strike': by,
+        'base': period_label,
+    }
+
+
+def calculate_many(symbols=None, max_expirations=6, weight_mode=None, window_pct=None, rate=None, force=False):
+    """Calcula exposições separadas para SPY/QQQ em 0DTE e semanal, no strike original do ETF."""
     global yf
     if yf is None:
         import yfinance as _yf
         yf = _yf
-    """Retorna estrutura agregada do motor do último dashboard (QQQ+NDX no eixo NQ)."""
-    if rate is not None: CONFIG['risk_free']=float(rate)
-    if window_pct is not None: CONFIG['strike_range']=float(window_pct)
-    CONFIG['max_exp']=int(max_expirations or 6)
-    if not force and _CACHE['v'] is not None and time.time()-_CACHE['t']<540: return _CACHE['v']
-    lab,vstr,venc,_=get_nq_contract(); nq=float(yf.Ticker('NQ=F').fast_info.last_price); today=date.today(); parts=[]; errors=[]
-    for src in CONFIG['sources']:
-        try: parts.append(load_source(src,nq,today,venc,CONFIG['max_exp']))
-        except Exception as e: errors.append(f"{src['label']}: {type(e).__name__}: {str(e)[:130]}")
-    if not parts: raise RuntimeError(' | '.join(errors) or 'Yahoo sem cadeia de opções')
-    full=enrich(pd.concat(parts,ignore_index=True)); v=compute_view(full,nq); by=full.groupby('strike').agg(gex=('gex','sum'),dex=('dex','sum'),vanna=('vex','sum'),charm=('charm','sum'),vega=('vega','sum'),volga=('volga','sum'),oi=('oi','sum'),iv=('iv','mean')).join(full[full.type=='call'].groupby('strike').gex.sum().rename('call_gex')).join(full[full.type=='put'].groupby('strike').gex.sum().rename('put_gex')).fillna(0)
-    result={'spot':nq,'source':'Yahoo · QQQ + NDX','contract':f'{lab} ({vstr})','expirations':sorted(full.exp.unique().tolist()),'n_contracts':len(full),'totals':{c:float(full[c].sum()) for c in ['gex','dex','vex','charm','vega','volga']},'sides':{'gex_calls':float(full.loc[full.type=='call','gex'].sum()),'gex_puts':float(full.loc[full.type=='put','gex'].sum())},'gamma_flip':v['flip'],'zero_gamma':zero_gamma(full,nq),'call_wall':v['cw'],'put_wall':v['pw'],'extra':v['extra'],'strikes':v['strikes'],'by_strike':by,'errors':errors,'base':'front month NQ' if full.front.any() else 'vencimentos carregados'}
-    _CACHE.update(t=time.time(),v=result); return result
+    if rate is not None:
+        CONFIG['risk_free'] = float(rate)
+    if window_pct is not None:
+        CONFIG['strike_range'] = float(window_pct)
+    today = date.today()
+    cache_key = (tuple(symbols or ['SPY','QQQ']), int(max_expirations or 6), float(CONFIG['risk_free']), str(today))
+    if not force and _CACHE.get('key') == cache_key and _CACHE['v'] is not None and time.time()-_CACHE['t'] < 300:
+        return _CACHE['v']
+    selected = list(symbols or ['SPY','QQQ'])
+    results, errors = {}, []
+    friday = today + timedelta(days=(4-today.weekday()) % 7)
+    for symbol in selected:
+        try:
+            src = {'ticker': symbol, 'multiplier': 100, 'label': symbol, 'use_factor': False}
+            # Carrega a cadeia do próprio ETF: strike/spot permanecem em SPY ou QQQ.
+            raw = load_source(src, 1.0, today, today, int(max_expirations or 6))
+            raw['factor'] = 1.0
+            raw['strike'] = raw['K'].round().astype(int)
+            raw['front'] = raw['exp'] == min(raw['exp'].unique())
+            zero = raw[raw['exp'] == str(today)]
+            week = raw[raw['exp'] <= str(friday)]
+            for label, subset in [('0DTE', zero), ('Semanal', week)]:
+                result = _asset_result(subset, symbol, label)
+                if result is not None:
+                    results[(symbol, label)] = result
+        except Exception as exc:
+            errors.append(f'{symbol}: {type(exc).__name__}: {str(exc)[:140]}')
+    if not results:
+        raise RuntimeError(' | '.join(errors) or 'Yahoo não retornou cadeia de opções para SPY/QQQ')
+    _CACHE.update(t=time.time(), v=results, key=cache_key)
+    if errors:
+        results['_errors'] = errors
+    return results
