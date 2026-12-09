@@ -27,7 +27,7 @@ import pytz
 import streamlit as st
 import yfinance as yf
 
-import gex
+import gex_motor as gex
 
 st.set_page_config(
     page_title="Viés Macro 15M — RSI vs SMA + GEX",
@@ -1218,55 +1218,86 @@ def render_dashboard(
 
 
 # ----------------------------------------------------------------------------
-# Aba 2 — GEX (motor do último dashboard)
+# Aba 2 — GEX SPY / QQQ: 0DTE e semanal
 # ----------------------------------------------------------------------------
 @st.cache_data(ttl=GEX_REFRESH_S - 5, show_spinner=False)
-def load_gex_latest(max_expirations: int, rate: float):
-    return gex.calculate_many(max_expirations=max_expirations, rate=rate)
+def load_gex_latest(symbols: Tuple[str, ...], rate: float):
+    return gex.calculate_many(symbols=list(symbols), max_expirations=6, rate=rate)
+
 
 def _fmt_gex(v, decimals=2):
     return f"{v:,.{decimals}f}" if v is not None and np.isfinite(v) else "—"
 
+
 def build_gex_latest_figure(data: dict) -> go.Figure:
-    df=data['strikes'].copy(); fig=make_subplots(rows=2,cols=1,shared_xaxes=True,vertical_spacing=0.10,
-        subplot_titles=("GEX líquido por strike (US$ milhões)","DEX · Vanna · Charm · Vega · Volga (US$ milhões)"))
-    x=df['strike']
-    fig.add_trace(go.Bar(x=x,y=df['gex'],name='GEX',marker_color=[UP if v>=0 else DOWN for v in df['gex']]),row=1,col=1)
-    for col,name in [('dex','DEX'),('vanna','Vanna'),('charm','Charm'),('vega','Vega'),('volga','Volga')]:
-        fig.add_trace(go.Scatter(x=x,y=df[col],mode='lines',name=name),row=2,col=1)
-    marks=[(data['spot'],'white','Spot'),(data.get('gamma_flip'),'#f59e0b','Gamma Flip'),(data.get('zero_gamma'),'#a78bfa','Zero Gamma'),(data.get('call_wall'),UP,'Call Wall'),(data.get('put_wall'),DOWN,'Put Wall'),(data['extra'].get('max_gamma'),'#38bdf8','Max Gamma')]
-    for val,color,label_ in marks:
+    df = data['strikes'].copy()
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.10,
+        subplot_titles=(f"{data['symbol']} · {data['period']} · GEX por strike (US$ milhões)",
+                        "DEX · Vanna (US$ milhões)"))
+    x = df['strike']
+    fig.add_trace(go.Bar(x=x, y=df['gex'], name='GEX',
+        marker_color=[UP if v >= 0 else DOWN for v in df['gex']]), row=1, col=1)
+    for col, name in [('dex','DEX'), ('vanna','Vanna')]:
+        fig.add_trace(go.Scatter(x=x, y=df[col], mode='lines', name=name), row=2, col=1)
+    marks = [(data['spot'],'white','Spot'), (data.get('gamma_flip'),'#f59e0b','Gamma Flip'),
+             (data.get('zero_gamma'),'#a78bfa','Zero Gamma'), (data.get('call_wall'),UP,'Call Wall'),
+             (data.get('put_wall'),DOWN,'Put Wall'), (data['extra'].get('max_gamma'),'#38bdf8','Max Gamma')]
+    for val, color, label_ in marks:
         if val is not None and np.isfinite(val):
-            fig.add_vline(x=val,line_color=color,line_dash='dash',annotation_text=label_,annotation_position='top',row=1,col=1)
-            fig.add_vline(x=val,line_color=color,line_dash='dot',opacity=.45,row=2,col=1)
-    fig.update_layout(height=700,template='plotly_dark',paper_bgcolor='rgba(0,0,0,0)',plot_bgcolor='rgba(255,255,255,0.02)',
-        barmode='relative',hovermode='x unified',margin=dict(l=10,r=10,t=55,b=10),legend=dict(orientation='h',y=-.12))
-    fig.update_yaxes(title_text='US$ milhões',gridcolor='rgba(255,255,255,.07)')
-    fig.update_xaxes(title_text='Strike NQ',row=2,col=1)
+            fig.add_vline(x=val, line_color=color, line_dash='dash', annotation_text=label_,
+                          annotation_position='top', row=1, col=1)
+            fig.add_vline(x=val, line_color=color, line_dash='dot', opacity=.45, row=2, col=1)
+    fig.update_layout(height=650, template='plotly_dark', paper_bgcolor='rgba(0,0,0,0)',
+        plot_bgcolor='rgba(255,255,255,0.02)', barmode='relative', hovermode='x unified',
+        margin=dict(l=10,r=10,t=55,b=10), legend=dict(orientation='h', y=-.12))
+    fig.update_yaxes(title_text='US$ milhões', gridcolor='rgba(255,255,255,.07)')
+    fig.update_xaxes(title_text=f"Strike {data['symbol']}", row=2, col=1)
     return fig
 
-def render_gex(max_expirations: int, rate: float) -> None:
-    with st.spinner('Carregando cadeia de opções QQQ + NDX e calculando exposições…'):
-        try: data=load_gex_latest(int(max_expirations),float(rate))
+
+def render_gex(symbols: List[str], rate: float) -> None:
+    with st.spinner('Carregando opções de SPY e QQQ; calculando GEX, DEX e Vanna…'):
+        try:
+            results = load_gex_latest(tuple(symbols), float(rate))
         except Exception as e:
             st.error(f'Falha ao calcular GEX: {type(e).__name__}: {e}')
             return
-    st.caption(f"Fonte: {data['source']} · Contrato: {data['contract']} · Base: {data['base']} · Atualização automática conforme controle da aba.")
-    totals=data['totals']; extras=data['extra']
-    cards=[('Spot NQ',_fmt_gex(data['spot'])),('GEX líquido',f"{totals['gex']:+,.2f} M"),('DEX líquido',f"{totals['dex']:+,.2f} M"),
-      ('Vanna líquida',f"{totals['vex']:+,.2f} M"),('Charm líquido',f"{totals['charm']:+,.2f} M"),('Contratos',f"{data['n_contracts']:,}")]
-    cols=st.columns(len(cards))
-    for c,(lab,val) in zip(cols,cards): c.metric(lab,val)
-    levels=[('Gamma Flip',data.get('gamma_flip')),('Zero Gamma',data.get('zero_gamma')),('Call Wall',data.get('call_wall')),('Put Wall',data.get('put_wall')),('Max Gamma',extras.get('max_gamma')),('Max Pain (maior OI)',extras.get('max_pain')),('Flip acumulado',extras.get('flip_cum'))]
-    lcols=st.columns(4)
-    for i,(lab,val) in enumerate(levels): lcols[i%4].metric(lab,_fmt_gex(val,0))
-    st.plotly_chart(build_gex_latest_figure(data),use_container_width=True,config={'displayModeBar':False})
-    st.subheader('Exposição por strike')
-    table=data['strikes'].copy().rename(columns={'strike':'Strike','gex':'GEX','dex':'DEX','vanna':'Vanna','charm':'Charm','vega':'Vega','volga':'Volga','cumgex':'GEX acumulado'})
-    st.dataframe(table.style.format({c:'{:+,.3f}' for c in ['GEX','DEX','Vanna','Charm','Vega','Volga','GEX acumulado']},na_rep='—'),use_container_width=True,hide_index=True)
-    st.download_button('Baixar exposições por strike (CSV)',data=table.to_csv(index=False).encode('utf-8'),file_name=f"gex_nq_{datetime.now(TIMEZONE_NY):%Y%m%d_%H%M}.csv",mime='text/csv')
-    if data.get('errors'): st.warning('Fontes com falha parcial: '+' | '.join(data['errors']))
-    st.caption('Motor e fórmulas do último código: OI × multiplicador × Gamma/Greeks BSM; QQQ convertido para strikes equivalentes de NQ pelo fator NQ/QQQ; NDX sem fator. GEX é calculado em US$ milhões; não representa diretamente o posicionamento real dos dealers. Dados de opções do Yahoo podem ter atraso e OI costuma atualizar uma vez ao dia.')
+    errors = results.get('_errors', [])
+    for symbol in symbols:
+        st.subheader(symbol)
+        period_tabs = st.tabs(['0DTE', 'Semanal'])
+        for tab, period in zip(period_tabs, ['0DTE', 'Semanal']):
+            with tab:
+                data = results.get((symbol, period))
+                if not data:
+                    st.info(f'Sem cadeia de opções disponível para {symbol} no recorte {period}.')
+                    continue
+                totals = data['totals']
+                cols = st.columns(4)
+                cols[0].metric('Spot ' + symbol, _fmt_gex(data['spot']))
+                cols[1].metric('GEX líquido', f"{totals['gex']:+,.2f} M")
+                cols[2].metric('DEX líquido', f"{totals['dex']:+,.2f} M")
+                cols[3].metric('Vanna líquida', f"{totals['vex']:+,.2f} M")
+                st.caption(f"Vencimentos: {', '.join(data['expirations'])} · Contratos: {data['n_contracts']:,} · Fonte: Yahoo Finance")
+                levels = [('Gamma Flip',data.get('gamma_flip')), ('Zero Gamma',data.get('zero_gamma')),
+                          ('Call Wall',data.get('call_wall')), ('Put Wall',data.get('put_wall')),
+                          ('Max Gamma',data['extra'].get('max_gamma'))]
+                lcols = st.columns(len(levels))
+                for c, (label_, value) in zip(lcols, levels):
+                    c.metric(label_, _fmt_gex(value, 2))
+                st.plotly_chart(build_gex_latest_figure(data), use_container_width=True,
+                                key=f"chart_gex_{symbol}_{period}", config={'displayModeBar':False})
+                table = data['strikes'].copy().rename(columns={'strike':'Strike','gex':'GEX','dex':'DEX','vanna':'Vanna'})
+                show = [c for c in ['Strike','GEX','DEX','Vanna'] if c in table]
+                st.dataframe(table[show].style.format({c:'{:+,.3f}' for c in show if c != 'Strike'}, na_rep='—'),
+                             use_container_width=True, hide_index=True)
+                st.download_button(f'Baixar {symbol} {period} (CSV)',
+                    data=table[show].to_csv(index=False).encode('utf-8'),
+                    file_name=f"gex_{symbol.lower()}_{period.lower()}_{datetime.now(TIMEZONE_NY):%Y%m%d_%H%M}.csv",
+                    mime='text/csv', key=f"dl_{symbol}_{period}")
+    if errors:
+        st.warning('Falhas parciais: ' + ' | '.join(errors))
+    st.caption('Exposições calculadas separadamente no strike original de cada ETF (sem converter para NQ). 0DTE considera vencimento na data de hoje; Semanal agrega vencimentos até a sexta-feira da semana. Dados de opções do Yahoo podem ter atraso e o Open Interest normalmente é atualizado uma vez ao dia.')
 
 
 # ----------------------------------------------------------------------------
@@ -1317,8 +1348,8 @@ def main() -> None:
                     key=f"w_{key_t}",
                 )
 
-        st.header("GEX — motor do último código")
-        gex_exp = st.slider("Vencimentos carregados", min_value=1, max_value=6, value=6)
+        st.header("GEX — ativos e períodos")
+        gex_symbols = st.multiselect("Ativos GEX", ["SPY", "QQQ"], default=["SPY", "QQQ"])
         gex_rate = st.number_input("Taxa livre de risco (% a.a.)", 0.0, 15.0, 5.0, step=0.25) / 100.0
         gex_auto = st.checkbox(f"Auto-atualizar GEX ({GEX_REFRESH_S}s)", value=True)
 
@@ -1329,7 +1360,7 @@ def main() -> None:
         int(rsi_len), int(ma_len), include_extended, closed_only,
         candles_chart, ncols, rss_weights, float(max_delay),
     )
-    gex_args = (int(gex_exp), float(gex_rate))
+    gex_args = (gex_symbols, float(gex_rate))
 
     tab_macro, tab_gex = st.tabs(["📊 Viés Macro 15M", "🧲 GEX"])
     with tab_macro:
