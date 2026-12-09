@@ -1218,165 +1218,55 @@ def render_dashboard(
 
 
 # ----------------------------------------------------------------------------
-# Aba 2 — GEX
+# Aba 2 — GEX (motor do último dashboard)
 # ----------------------------------------------------------------------------
 @st.cache_data(ttl=GEX_REFRESH_S - 5, show_spinner=False)
-def load_gex(
-    symbols: Tuple[str, ...],
-    max_expirations: int,
-    weight_mode: str,
-    window_pct: float,
-    rate: float,
-) -> Dict[str, dict]:
-    return gex.calculate_many(
-        list(symbols),
-        r=rate,
-        max_expirations=max_expirations,
-        weight_mode=weight_mode,
-        window_pct=window_pct,
-    )
+def load_gex_latest(max_expirations: int, rate: float):
+    return gex.calculate_many(max_expirations=max_expirations, rate=rate)
 
+def _fmt_gex(v, decimals=2):
+    return f"{v:,.{decimals}f}" if v is not None and np.isfinite(v) else "—"
 
-def _fmt_level(v: float) -> str:
-    return f"{v:,.2f}" if np.isfinite(v) else "-"
-
-
-def build_gex_figure(results: Dict[str, dict], ncols: int = 2) -> go.Figure:
-    items = [(s, r) for s, r in results.items() if not r["by_strike"].empty]
-    nrows = int(np.ceil(len(items) / ncols))
-
-    def title(sym: str, r: dict) -> str:
-        return (
-            f"<b>{sym}</b> · Spot {r['spot']:,.2f} · CW {_fmt_level(r['call_wall'])} · "
-            f"PW {_fmt_level(r['put_wall'])} · ZG {_fmt_level(r['zero_gamma'])}"
-        )
-
-    fig = make_subplots(
-        rows=nrows, cols=ncols,
-        subplot_titles=[title(s, r) for s, r in items],
-        vertical_spacing=0.14 if nrows > 1 else 0.1, horizontal_spacing=0.07,
-    )
-    for i, (sym, r) in enumerate(items):
-        row, col = i // ncols + 1, i % ncols + 1
-        bs = r["by_strike"]
-        strikes = bs.index.to_numpy(dtype=float)
-        width = float(np.median(np.diff(strikes))) * 0.8 if len(strikes) > 1 else 1.0
-
-        fig.add_trace(go.Bar(
-            x=strikes, y=bs["call"] / 1e6, width=width, marker_color=UP, name="Calls",
-            hovertemplate="Strike %{x:,.2f}<br>Calls %{y:,.1f} M<extra></extra>"), row=row, col=col)
-        fig.add_trace(go.Bar(
-            x=strikes, y=bs["put"] / 1e6, width=width, marker_color=DOWN, name="Puts",
-            hovertemplate="Strike %{x:,.2f}<br>Puts %{y:,.1f} M<extra></extra>"), row=row, col=col)
-
-        marks = (
-            (r["spot"], "#ffffff", "dash", "Spot"),
-            (r["call_wall"], UP, "dashdot", "CW"),
-            (r["put_wall"], DOWN, "dashdot", "PW"),
-            (r["zero_gamma"], AMBER, "dot", "ZG"),
-        )
-        for xv, colr, dash, txt in marks:
-            if np.isfinite(xv):
-                fig.add_vline(
-                    x=xv, line_color=colr, line_dash=dash, line_width=1.4,
-                    annotation_text=txt, annotation_position="top",
-                    annotation_font_size=10, row=row, col=col,
-                )
-        fig.update_xaxes(tickfont=dict(size=10), showgrid=False, row=row, col=col)
-        fig.update_yaxes(
-            title_text="GEX (US$ M / 1%)" if col == 1 else None,
-            tickfont=dict(size=10), gridcolor="rgba(255,255,255,0.06)", row=row, col=col,
-        )
-
-    fig.update_layout(
-        height=360 * nrows,
-        template="plotly_dark",
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(255,255,255,0.02)",
-        margin=dict(l=10, r=10, t=55, b=10),
-        barmode="relative",
-        showlegend=False,
-        hovermode="x unified",
-        font=dict(size=11),
-    )
-    fig.update_annotations(font_size=11)
+def build_gex_latest_figure(data: dict) -> go.Figure:
+    df=data['strikes'].copy(); fig=make_subplots(rows=2,cols=1,shared_xaxes=True,vertical_spacing=0.10,
+        subplot_titles=("GEX líquido por strike (US$ milhões)","DEX · Vanna · Charm · Vega · Volga (US$ milhões)"))
+    x=df['strike']
+    fig.add_trace(go.Bar(x=x,y=df['gex'],name='GEX',marker_color=[UP if v>=0 else DOWN for v in df['gex']]),row=1,col=1)
+    for col,name in [('dex','DEX'),('vanna','Vanna'),('charm','Charm'),('vega','Vega'),('volga','Volga')]:
+        fig.add_trace(go.Scatter(x=x,y=df[col],mode='lines',name=name),row=2,col=1)
+    marks=[(data['spot'],'white','Spot'),(data.get('gamma_flip'),'#f59e0b','Gamma Flip'),(data.get('zero_gamma'),'#a78bfa','Zero Gamma'),(data.get('call_wall'),UP,'Call Wall'),(data.get('put_wall'),DOWN,'Put Wall'),(data['extra'].get('max_gamma'),'#38bdf8','Max Gamma')]
+    for val,color,label_ in marks:
+        if val is not None and np.isfinite(val):
+            fig.add_vline(x=val,line_color=color,line_dash='dash',annotation_text=label_,annotation_position='top',row=1,col=1)
+            fig.add_vline(x=val,line_color=color,line_dash='dot',opacity=.45,row=2,col=1)
+    fig.update_layout(height=700,template='plotly_dark',paper_bgcolor='rgba(0,0,0,0)',plot_bgcolor='rgba(255,255,255,0.02)',
+        barmode='relative',hovermode='x unified',margin=dict(l=10,r=10,t=55,b=10),legend=dict(orientation='h',y=-.12))
+    fig.update_yaxes(title_text='US$ milhões',gridcolor='rgba(255,255,255,.07)')
+    fig.update_xaxes(title_text='Strike NQ',row=2,col=1)
     return fig
 
-
-def render_gex(
-    symbols: List[str],
-    max_expirations: int,
-    weight_label: str,
-    window_pct: float,
-    rate: float,
-) -> None:
-    if not symbols:
-        st.info("Selecione ao menos um ativo na barra lateral (seção GEX).")
-        return
-
-    weight_mode = gex.WEIGHT_VOLUME if weight_label.startswith("Volume") else gex.WEIGHT_OI
-    with st.spinner("Calculando GEX (cadeia de opções)..."):
-        results = load_gex(tuple(symbols), int(max_expirations), weight_mode, float(window_pct), float(rate))
-
-    rows = []
-    for sym, r in results.items():
-        spot, zg = r["spot"], r["zero_gamma"]
-        if r["error"] and r["by_strike"].empty:
-            continue
-        exps = r["expirations"]
-        rows.append({
-            "Ativo": sym,
-            "Spot": spot,
-            "Vencimentos": exps[0] if len(exps) == 1 else f"{exps[0]} → {exps[-1]}",
-            "Contratos": r["n_contracts"],
-            "GEX Total ($M)": r["gex_total"] / 1e6,
-            "Regime": gex.gex_regime(r["gex_total"]),
-            "Call Wall": r["call_wall"],
-            "Put Wall": r["put_wall"],
-            "Zero Gamma": zg,
-            "Spot vs ZG": ("ACIMA" if spot > zg else "ABAIXO") if np.isfinite(zg) else "-",
-        })
-
-    errors = [f"{s}: {r['error']}" for s, r in results.items() if r["error"]]
-    if not rows:
-        st.warning("Sem dados de GEX no momento. " + (" | ".join(errors) if errors else ""))
-        return
-
-    table = pd.DataFrame(rows)
-    styled = _style_map(table.style, hl_status, ["Spot vs ZG"])
-    styled = _style_map(styled, hl_sign, ["GEX Total ($M)"])
-    styled = styled.format({
-        "Spot": "{:,.2f}", "Contratos": "{:,}", "GEX Total ($M)": "{:+,.1f}",
-        "Call Wall": "{:,.1f}", "Put Wall": "{:,.1f}", "Zero Gamma": "{:,.2f}",
-    }, na_rep="-")
-    stretch(st.dataframe, styled, hide_index=True)
-
-    stretch(
-        st.plotly_chart, build_gex_figure(results), key="chart_gex",
-        config={"displayModeBar": False},
-    )
-
-    if errors:
-        st.caption("Avisos: " + " | ".join(errors))
-
-    frames = [
-        r["by_strike"].reset_index().assign(ticker=sym)
-        for sym, r in results.items() if not r["by_strike"].empty
-    ]
-    if frames:
-        st.download_button(
-            "Baixar GEX por strike (CSV)",
-            data=pd.concat(frames, ignore_index=True).to_csv(index=False).encode("utf-8"),
-            file_name=f"gex_{datetime.now(TIMEZONE_NY):%Y%m%d_%H%M}.csv",
-            mime="text/csv",
-        )
-
-    st.caption(
-        f"GEX = ±Gamma(BSM) × {'Volume' if weight_mode == gex.WEIGHT_VOLUME else 'Open Interest'} × 100 × S² × 0,01 "
-        "(US$ por 1% de movimento; calls +, puts −). CW/PW = strike de maior GEX de calls / puts; "
-        "ZG = spot em que o GEX líquido muda de sinal. Vencimentos já encerrados (após 16:00 ET) são ignorados. "
-        "É um proxy: não mede o posicionamento real dos dealers, e os dados do Yahoo têm atraso."
-    )
+def render_gex(max_expirations: int, rate: float) -> None:
+    with st.spinner('Carregando cadeia de opções QQQ + NDX e calculando exposições…'):
+        try: data=load_gex_latest(int(max_expirations),float(rate))
+        except Exception as e:
+            st.error(f'Falha ao calcular GEX: {type(e).__name__}: {e}')
+            return
+    st.caption(f"Fonte: {data['source']} · Contrato: {data['contract']} · Base: {data['base']} · Atualização automática conforme controle da aba.")
+    totals=data['totals']; extras=data['extra']
+    cards=[('Spot NQ',_fmt_gex(data['spot'])),('GEX líquido',f"{totals['gex']:+,.2f} M"),('DEX líquido',f"{totals['dex']:+,.2f} M"),
+      ('Vanna líquida',f"{totals['vex']:+,.2f} M"),('Charm líquido',f"{totals['charm']:+,.2f} M"),('Contratos',f"{data['n_contracts']:,}")]
+    cols=st.columns(len(cards))
+    for c,(lab,val) in zip(cols,cards): c.metric(lab,val)
+    levels=[('Gamma Flip',data.get('gamma_flip')),('Zero Gamma',data.get('zero_gamma')),('Call Wall',data.get('call_wall')),('Put Wall',data.get('put_wall')),('Max Gamma',extras.get('max_gamma')),('Max Pain (maior OI)',extras.get('max_pain')),('Flip acumulado',extras.get('flip_cum'))]
+    lcols=st.columns(4)
+    for i,(lab,val) in enumerate(levels): lcols[i%4].metric(lab,_fmt_gex(val,0))
+    st.plotly_chart(build_gex_latest_figure(data),use_container_width=True,config={'displayModeBar':False})
+    st.subheader('Exposição por strike')
+    table=data['strikes'].copy().rename(columns={'strike':'Strike','gex':'GEX','dex':'DEX','vanna':'Vanna','charm':'Charm','vega':'Vega','volga':'Volga','cumgex':'GEX acumulado'})
+    st.dataframe(table.style.format({c:'{:+,.3f}' for c in ['GEX','DEX','Vanna','Charm','Vega','Volga','GEX acumulado']},na_rep='—'),use_container_width=True,hide_index=True)
+    st.download_button('Baixar exposições por strike (CSV)',data=table.to_csv(index=False).encode('utf-8'),file_name=f"gex_nq_{datetime.now(TIMEZONE_NY):%Y%m%d_%H%M}.csv",mime='text/csv')
+    if data.get('errors'): st.warning('Fontes com falha parcial: '+' | '.join(data['errors']))
+    st.caption('Motor e fórmulas do último código: OI × multiplicador × Gamma/Greeks BSM; QQQ convertido para strikes equivalentes de NQ pelo fator NQ/QQQ; NDX sem fator. GEX é calculado em US$ milhões; não representa diretamente o posicionamento real dos dealers. Dados de opções do Yahoo podem ter atraso e OI costuma atualizar uma vez ao dia.')
 
 
 # ----------------------------------------------------------------------------
@@ -1427,13 +1317,10 @@ def main() -> None:
                     key=f"w_{key_t}",
                 )
 
-        st.header("GEX")
-        gex_symbols = st.multiselect("Ativos", GEX_UNIVERSE, default=GEX_DEFAULT)
-        gex_exp = st.slider("Vencimentos (1 = 0DTE / mais próximo)", min_value=1, max_value=6, value=1)
-        gex_weight = st.radio("Ponderação", ["Volume intradiário", "Open Interest"], index=0)
-        gex_window = st.slider("Janela de strikes (± % do spot)", min_value=3, max_value=20, value=10)
-        gex_rate = st.number_input("Taxa livre de risco (% a.a.)", 0.0, 15.0, gex.DEFAULT_RATE * 100, step=0.25) / 100.0
-        gex_auto = st.checkbox(f"Auto-atualizar GEX ({GEX_REFRESH_S}s)", value=False)
+        st.header("GEX — motor do último código")
+        gex_exp = st.slider("Vencimentos carregados", min_value=1, max_value=6, value=6)
+        gex_rate = st.number_input("Taxa livre de risco (% a.a.)", 0.0, 15.0, 5.0, step=0.25) / 100.0
+        gex_auto = st.checkbox(f"Auto-atualizar GEX ({GEX_REFRESH_S}s)", value=True)
 
         if stretch(st.button, "Atualizar Agora"):
             st.cache_data.clear()
@@ -1442,7 +1329,7 @@ def main() -> None:
         int(rsi_len), int(ma_len), include_extended, closed_only,
         candles_chart, ncols, rss_weights, float(max_delay),
     )
-    gex_args = (gex_symbols, int(gex_exp), gex_weight, gex_window / 100.0, float(gex_rate))
+    gex_args = (int(gex_exp), float(gex_rate))
 
     tab_macro, tab_gex = st.tabs(["📊 Viés Macro 15M", "🧲 GEX"])
     with tab_macro:
