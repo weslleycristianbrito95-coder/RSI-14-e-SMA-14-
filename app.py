@@ -1,5 +1,6 @@
 """
 Viés Macro 15M — RSI vs SMA, Risk Sentiment Score (RSS), BOP/RSI 5m, alinhamento de médias 1m e GEX intradiário.
+ARQUIVO ÚNICO (app + módulo GEX unificados). Não precisa mais de gex.py.
 
 Abas:
   1. Viés Macro 15M : RSI(14) vs SMA(20) em 15m, EMA8 30m, VWAP RTH 1m, Z-Scores, RSS_t,
@@ -22,12 +23,33 @@ Painel de alinhamento de médias (todos os ativos, leitura sem inversão):
   BAIXA : espelho (preço < SMA34 < SMA89 < SMA179, tudo abaixo da EMA8 30m).
   O alarme dispara na transição para o sinal, apenas para ativos ao vivo.
 
+Módulo GEX (embutido neste arquivo):
+  1. T = tempo (em anos, com minutos) até 16:00 ET do vencimento, com piso de 15 min.
+  2. IV recalculada pelo MID (bid+ask)/2 invertendo o BSM; a IV do Yahoo é só fallback.
+  3. Contratos sem cotação (bid = ask = 0) são descartados.
+  4. BSM com dividend yield (Merton), q por ativo (GEX_DIVIDEND_YIELD).
+  5. Zero Gamma por VARREDURA DE SPOT (cruzamento de sinal mais próximo do spot).
+  6. Call Wall = maior GEX de calls em strikes >= spot; Put Wall = maior |GEX| de puts em strikes <= spot.
+  7. Fallback automático para Open Interest se o volume do dia vier zerado.
+  8. Download das cadeias em paralelo, com retry/backoff e pedido de vencimentos serializado por lock
+     (evita 429 e corrida de cookie/crumb); erros reais do Yahoo são reportados.
+  GEX (US$ por 1% de movimento) = ± Gamma(BSM) × peso × 100 × S² × 0,01  (calls +, puts −).
+  É um proxy: não mede o posicionamento real dos dealers, e os dados do Yahoo têm atraso.
+
 Executar:  streamlit run app.py
+Dependências: streamlit, yfinance, pandas, numpy, plotly, pytz (scipy opcional).
 """
+from __future__ import annotations
+
 import io
+import math
+import random
+import threading
+import time as _time          # módulo time (sleep); `time` abaixo é datetime.time
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -37,7 +59,15 @@ import pytz
 import streamlit as st
 import yfinance as yf
 
-import gex
+try:  # scipy é opcional
+    from scipy.special import ndtr as _ndtr
+except Exception:  # pragma: no cover
+    _erf = np.frompyfunc(math.erf, 1, 1)
+
+    def _ndtr(x):
+        x = np.asarray(x, dtype=float)
+        return 0.5 * (1.0 + _erf(x / math.sqrt(2.0)).astype(float))
+
 
 st.set_page_config(
     page_title="Viés Macro 15M — RSI vs SMA + GEX",
@@ -160,9 +190,379 @@ def _style_map(styler, func, subset):
     return fn(func, subset=subset)
 
 
-# ----------------------------------------------------------------------------
+# ============================================================================
+# MÓDULO GEX (antigo gex.py)
+# ============================================================================
+WEIGHT_VOLUME = "volume"
+WEIGHT_OI = "oi"
+DEFAULT_RATE = 0.045
+
+SQRT_2PI = math.sqrt(2.0 * math.pi)
+YEAR_S = 365.0 * 24.0 * 3600.0
+T_FLOOR = 15.0 * 60.0 / YEAR_S          # 15 min
+MIN_IV, MAX_IV = 0.02, 3.0
+GRID_POINTS = 161
+
+# Concorrência reduzida para não tomar rate limit do Yahoo
+MAX_SYMBOL_WORKERS = 3
+MAX_CHAIN_WORKERS = 3
+YF_RETRIES = 4
+YF_BACKOFF = 0.8          # segundos; dobra a cada tentativa
+YF_MIN_GAP = 0.15         # espaçamento mínimo entre pedidos de vencimentos
+
+_YF_LOCK = threading.Lock()   # serializa o pedido de vencimentos (cookie/crumb)
+
+# Dividend yield aproximado (a.a.). Ajuste se quiser mais precisão.
+GEX_DIVIDEND_YIELD: Dict[str, float] = {
+    "SPY": 0.013, "^SPX": 0.013, "^GSPC": 0.013,
+    "QQQ": 0.006, "^NDX": 0.007,
+    "IWM": 0.012, "DIA": 0.017,
+    "NVDA": 0.0003, "TSLA": 0.0, "AAPL": 0.005, "MSFT": 0.007, "AMZN": 0.0,
+}
+
+
+# ---- Black-Scholes-Merton ---------------------------------------------------
+def bsm_gamma(S, K, T, sigma, r, q):
+    """Gamma BSM com dividend yield. Aceita arrays (broadcast)."""
+    vol_t = sigma * np.sqrt(T)
+    d1 = (np.log(S / K) + (r - q + 0.5 * sigma ** 2) * T) / vol_t
+    return np.exp(-q * T) * np.exp(-0.5 * d1 ** 2) / (SQRT_2PI * S * vol_t)
+
+
+def bsm_price(S, K, T, sigma, r, q, is_call):
+    vol_t = sigma * np.sqrt(T)
+    d1 = (np.log(S / K) + (r - q + 0.5 * sigma ** 2) * T) / vol_t
+    d2 = d1 - vol_t
+    disc_q, disc_r = np.exp(-q * T), np.exp(-r * T)
+    call = S * disc_q * _ndtr(d1) - K * disc_r * _ndtr(d2)
+    put = K * disc_r * _ndtr(-d2) - S * disc_q * _ndtr(-d1)
+    return np.where(is_call, call, put)
+
+
+def implied_vol(price, S, K, T, r, q, is_call, iters: int = 50) -> np.ndarray:
+    """IV por bisseção vetorizada. NaN quando o preço está fora dos limites do BSM."""
+    price = np.asarray(price, dtype=float)
+    K = np.asarray(K, dtype=float)
+    is_call = np.asarray(is_call, dtype=bool)
+    lo = np.full(price.shape, MIN_IV)
+    hi = np.full(price.shape, MAX_IV)
+    p_lo = bsm_price(S, K, T, lo, r, q, is_call)
+    p_hi = bsm_price(S, K, T, hi, r, q, is_call)
+    valid = np.isfinite(price) & (price >= p_lo) & (price <= p_hi)
+    for _ in range(iters):
+        mid = 0.5 * (lo + hi)
+        too_high = bsm_price(S, K, T, mid, r, q, is_call) > price
+        hi = np.where(too_high, mid, hi)
+        lo = np.where(too_high, lo, mid)
+    return np.where(valid, 0.5 * (lo + hi), np.nan)
+
+
+# ---- Tempo, spot, regime ----------------------------------------------------
+def years_to_close(expiry: str, now_ny: pd.Timestamp) -> float:
+    """Anos até 16:00 ET do vencimento, com piso de 15 min."""
+    exp_close = pd.Timestamp(expiry).tz_localize(TIMEZONE_NY) + pd.Timedelta(hours=16)
+    return max((exp_close - now_ny).total_seconds() / YEAR_S, T_FLOOR)
+
+
+def gex_regime(gex_total: float) -> str:
+    if gex_total is None or not np.isfinite(gex_total) or abs(gex_total) < 1e5:
+        return "NEUTRO"
+    return "GAMMA POSITIVO (estabiliza)" if gex_total > 0 else "GAMMA NEGATIVO (amplifica)"
+
+
+def _gex_get_spot(tk: yf.Ticker) -> float:
+    try:
+        fi = tk.fast_info
+        try:
+            v = float(fi["last_price"])
+        except Exception:
+            v = float(getattr(fi, "last_price"))
+        if np.isfinite(v) and v > 0:
+            return v
+    except Exception:
+        pass
+    for kwargs in ({"period": "1d", "interval": "1m"}, {"period": "5d", "interval": "1d"}):
+        try:
+            h = tk.history(**kwargs).dropna(subset=["Close"])
+            if not h.empty:
+                v = float(h["Close"].iloc[-1])
+                if np.isfinite(v) and v > 0:
+                    return v
+        except Exception:
+            continue
+    return float("nan")
+
+
+# ---- Yahoo: vencimentos e cadeias (com retry) -------------------------------
+def _gex_get_expirations(tk: yf.Ticker) -> Tuple[Tuple[str, ...], str]:
+    """Lista de vencimentos com retry/backoff. Retorna (vencimentos, motivo_da_falha)."""
+    last_err = ""
+    for attempt in range(YF_RETRIES):
+        try:
+            with _YF_LOCK:
+                opts = tuple(tk.options or ())
+                _time.sleep(YF_MIN_GAP)
+            if opts:
+                return opts, ""
+            last_err = "Yahoo retornou lista vazia de vencimentos (rate limit ou yfinance desatualizado)"
+        except Exception as exc:
+            last_err = f"Yahoo: {type(exc).__name__}: {exc}"
+        # limpa o cache interno para forçar novo download na próxima tentativa
+        for attr in ("_expirations", "_options"):
+            try:
+                setattr(tk, attr, {})
+            except Exception:
+                pass
+        _time.sleep(YF_BACKOFF * (2 ** attempt) + random.uniform(0, 0.3))
+    return (), last_err[:160]
+
+
+def _gex_open_expirations(options: Tuple[str, ...], now_ny: pd.Timestamp) -> List[str]:
+    out = []
+    for e in options:
+        try:
+            if pd.Timestamp(e).tz_localize(TIMEZONE_NY) + pd.Timedelta(hours=16) > now_ny:
+                out.append(e)
+        except Exception:
+            continue
+    return out
+
+
+def _gex_fetch_chain(tk: yf.Ticker, exp: str):
+    last = None
+    for attempt in range(YF_RETRIES):
+        try:
+            ch = tk.option_chain(exp)
+            return exp, ch.calls, ch.puts
+        except Exception as exc:
+            last = exc
+            _time.sleep(YF_BACKOFF * (2 ** attempt) + random.uniform(0, 0.3))
+    raise last  # type: ignore[misc]
+
+
+# ---- Limpeza da cadeia ------------------------------------------------------
+_NUM_COLS = ("strike", "bid", "ask", "lastPrice", "volume", "openInterest", "impliedVolatility")
+
+
+def gex_prepare_expiry(
+    calls: Optional[pd.DataFrame],
+    puts: Optional[pd.DataFrame],
+    spot: float,
+    T: float,
+    r: float,
+    q: float,
+    window_pct: float,
+) -> pd.DataFrame:
+    """Limpa calls+puts de um vencimento. Retorna colunas: strike, is_call, iv, volume, oi."""
+    frames = []
+    for is_call, df in ((True, calls), (False, puts)):
+        if df is None or df.empty:
+            continue
+        d = df.copy()
+        for c in _NUM_COLS:
+            if c not in d.columns:
+                d[c] = np.nan
+            d[c] = pd.to_numeric(d[c], errors="coerce")
+        d["volume"] = d["volume"].fillna(0.0)
+        d["openInterest"] = d["openInterest"].fillna(0.0)
+        d = d[d["strike"].notna() & (d["strike"] > 0)]
+        d = d[(d["strike"] / spot).between(1 - window_pct, 1 + window_pct)]
+        d = d[(d["bid"].fillna(0) > 0) | (d["ask"].fillna(0) > 0)]   # sem cotação = fora
+        if d.empty:
+            continue
+
+        two_sided = (d["bid"] > 0) & (d["ask"] >= d["bid"])
+        mid = ((d["bid"] + d["ask"]) / 2.0).where(two_sided)
+        iv_mid = implied_vol(
+            mid.to_numpy(dtype=float), spot, d["strike"].to_numpy(dtype=float),
+            T, r, q, np.full(len(d), is_call),
+        )
+        iv_yahoo = d["impliedVolatility"].where(d["impliedVolatility"].between(MIN_IV, MAX_IV))
+        iv = pd.Series(iv_mid, index=d.index).fillna(iv_yahoo)
+
+        out = pd.DataFrame({
+            "strike": d["strike"].astype(float),
+            "is_call": is_call,
+            "iv": iv,
+            "volume": d["volume"].astype(float),
+            "oi": d["openInterest"].astype(float),
+        }).dropna(subset=["iv"])
+        frames.append(out)
+
+    if not frames:
+        return pd.DataFrame(columns=["strike", "is_call", "iv", "volume", "oi"])
+    return pd.concat(frames, ignore_index=True)
+
+
+# ---- Agregação --------------------------------------------------------------
+def zero_gamma_from_profile(grid: np.ndarray, prof: np.ndarray, spot: float) -> float:
+    """Cruzamento de sinal mais próximo do spot, com interpolação linear."""
+    s = np.sign(prof)
+    idx = np.where(s[:-1] * s[1:] < 0)[0]
+    if len(idx) == 0:
+        return float("nan")
+    i = idx[np.argmin(np.abs(grid[idx] - spot))]
+    return float(grid[i] - prof[i] * (grid[i + 1] - grid[i]) / (prof[i + 1] - prof[i]))
+
+
+def gex_aggregate(contracts: pd.DataFrame, spot: float, r: float, q: float, window_pct: float) -> dict:
+    """contracts: strike, is_call, iv, w (peso bruto), T, exp. Retorna métricas de GEX."""
+    K = contracts["strike"].to_numpy(dtype=float)
+    iv = contracts["iv"].to_numpy(dtype=float)
+    T = contracts["T"].to_numpy(dtype=float)
+    sign = np.where(contracts["is_call"].to_numpy(dtype=bool), 1.0, -1.0)
+    sw = sign * contracts["w"].to_numpy(dtype=float) * 100.0   # contratos -> ações
+
+    gex_c = bsm_gamma(spot, K, T, iv, r, q) * sw * spot ** 2 * 0.01
+    tab = contracts.assign(gex=gex_c)
+
+    by_strike = (
+        tab.assign(side=np.where(tab["is_call"], "call", "put"))
+        .pivot_table(index="strike", columns="side", values="gex", aggfunc="sum", fill_value=0.0)
+        .reindex(columns=["call", "put"], fill_value=0.0)
+        .sort_index()
+    )
+    by_expiry = tab.groupby("exp")["gex"].sum().to_dict()
+
+    calls_up = by_strike.loc[by_strike.index >= spot, "call"]
+    puts_dn = by_strike.loc[by_strike.index <= spot, "put"]
+    call_wall = float(calls_up.idxmax()) if (not calls_up.empty and calls_up.max() > 0) else float("nan")
+    put_wall = float(puts_dn.idxmin()) if (not puts_dn.empty and puts_dn.min() < 0) else float("nan")
+
+    # Varredura de spot: recalcula o gamma de todos os contratos em cada ponto da grade
+    w = max(window_pct, 0.02)
+    grid = np.linspace(spot * (1 - w), spot * (1 + w), GRID_POINTS)
+    S = grid[:, None]
+    prof = (bsm_gamma(S, K[None, :], T[None, :], iv[None, :], r, q) * sw[None, :] * S ** 2 * 0.01).sum(axis=1)
+    zg = zero_gamma_from_profile(grid, prof, spot)
+
+    return {
+        "by_strike": by_strike,
+        "by_expiry": {k: float(v) for k, v in by_expiry.items()},
+        "call_wall": call_wall,
+        "put_wall": put_wall,
+        "zero_gamma": zg,
+        "gex_total": float(gex_c.sum()),
+        "profile": pd.DataFrame({"spot": grid, "gex": prof}),
+    }
+
+
+# ---- Download + cálculo por símbolo -----------------------------------------
+def _gex_empty(symbol: str, error: str = "") -> dict:
+    return {
+        "symbol": symbol, "spot": float("nan"),
+        "call_wall": float("nan"), "put_wall": float("nan"), "zero_gamma": float("nan"),
+        "gex_total": 0.0, "by_strike": pd.DataFrame(columns=["call", "put"]),
+        "expirations": [], "n_contracts": 0, "error": error,
+        "by_expiry": {}, "profile": pd.DataFrame(columns=["spot", "gex"]),
+        "weight_used": "", "dte_days": float("nan"),
+    }
+
+
+def gex_calculate_one(
+    symbol: str,
+    r: float = DEFAULT_RATE,
+    max_expirations: int = 1,
+    weight_mode: str = WEIGHT_VOLUME,
+    window_pct: float = 0.10,
+    pool: Optional[ThreadPoolExecutor] = None,
+) -> dict:
+    res = _gex_empty(symbol)
+    try:
+        tk = yf.Ticker(symbol)
+        now_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
+
+        all_exps, exp_err = _gex_get_expirations(tk)
+        if not all_exps:
+            res["error"] = exp_err or "Yahoo não retornou vencimentos"
+            return res
+        open_exps = _gex_open_expirations(all_exps, now_ny)
+        if not open_exps:
+            res["error"] = "todos os vencimentos retornados já expiraram"
+            return res
+        exps = open_exps[: max(1, int(max_expirations))]
+
+        spot = _gex_get_spot(tk)
+        if not np.isfinite(spot) or spot <= 0:
+            res["error"] = "spot indisponível"
+            return res
+
+        own_pool = pool is None
+        ex = pool or ThreadPoolExecutor(max_workers=MAX_CHAIN_WORKERS)
+        try:
+            chains = list(ex.map(lambda e: _gex_fetch_chain(tk, e), exps))
+        finally:
+            if own_pool:
+                ex.shutdown(wait=False)
+
+        q = GEX_DIVIDEND_YIELD.get(symbol, 0.0)
+        pieces = []
+        for exp, calls, puts in chains:
+            T = years_to_close(exp, now_ny)
+            d = gex_prepare_expiry(calls, puts, spot, T, r, q, window_pct)
+            if d.empty:
+                continue
+            d["T"] = T
+            d["exp"] = exp
+            pieces.append(d)
+        if not pieces:
+            res.update(spot=spot, error="cadeia vazia após filtros (sem cotação/IV válida)")
+            return res
+
+        contracts = pd.concat(pieces, ignore_index=True)
+        notes = []
+        weight_used = WEIGHT_OI if weight_mode == WEIGHT_OI else WEIGHT_VOLUME
+        if weight_used == WEIGHT_VOLUME and contracts["volume"].sum() <= 0:
+            weight_used = WEIGHT_OI
+            notes.append("volume zerado; usando Open Interest")
+        contracts["w"] = contracts["volume"] if weight_used == WEIGHT_VOLUME else contracts["oi"]
+        contracts = contracts[contracts["w"] > 0]
+        if contracts.empty:
+            res.update(spot=spot, expirations=exps, error="sem volume/OI nos strikes da janela")
+            return res
+
+        agg = gex_aggregate(contracts, spot, r, q, window_pct)
+        used = sorted(contracts["exp"].unique())
+        first = pd.Timestamp(used[0]).tz_localize(TIMEZONE_NY) + pd.Timedelta(hours=16)
+        dte = max((first - now_ny).total_seconds() / 86400.0, 0.0)
+        if dte > 1.5:
+            notes.append(f"vencimento mais próximo é {used[0]} (não é 0DTE)")
+
+        res.update(agg)
+        res.update(
+            spot=spot, expirations=used, n_contracts=int(len(contracts)),
+            weight_used=weight_used, dte_days=float(dte),
+            error=" / ".join(notes),
+        )
+        return res
+    except Exception as exc:
+        res["error"] = f"{type(exc).__name__}: {exc}"[:160]
+        return res
+
+
+def gex_calculate_many(
+    symbols: List[str],
+    r: float = DEFAULT_RATE,
+    max_expirations: int = 1,
+    weight_mode: str = WEIGHT_VOLUME,
+    window_pct: float = 0.10,
+) -> Dict[str, dict]:
+    """Calcula vários símbolos em paralelo. Preserva a ordem de `symbols`."""
+    symbols = list(dict.fromkeys(symbols))
+    if not symbols:
+        return {}
+    with ThreadPoolExecutor(max_workers=MAX_SYMBOL_WORKERS) as outer, \
+            ThreadPoolExecutor(max_workers=MAX_CHAIN_WORKERS) as inner:
+        futs = {
+            s: outer.submit(gex_calculate_one, s, r, max_expirations, weight_mode, window_pct, inner)
+            for s in symbols
+        }
+        return {s: f.result() for s, f in futs.items()}
+
+
+# ============================================================================
 # Estilos de tabela (compartilhados entre as abas)
-# ----------------------------------------------------------------------------
+# ============================================================================
 def hl_status(v):
     if v in ("ACIMA DA MÉDIA", "ACIMA"):
         return f"background-color: rgba(16,185,129,0.25); color: {UP}; font-weight: bold;"
@@ -215,9 +615,9 @@ def hl_signal(v):
     return ""
 
 
-# ----------------------------------------------------------------------------
-# Cálculos
-# ----------------------------------------------------------------------------
+# ============================================================================
+# Cálculos do dashboard macro
+# ============================================================================
 def calculate_rsi_wilder(series: pd.Series, period: int = 14) -> pd.Series:
     """RSI de Wilder. Mantém NaN no aquecimento; RSI=100 se não há perdas; 50 se não há movimento."""
     delta = series.diff()
@@ -815,9 +1215,9 @@ def fetch_and_process_data(
     return processed
 
 
-# ----------------------------------------------------------------------------
+# ============================================================================
 # Painel de resumo (termômetro + RSS + cards de amplitude)
-# ----------------------------------------------------------------------------
+# ============================================================================
 SUMMARY_CSS = """
 <style>
 .vm-hero{border:1px solid rgba(255,255,255,.10);border-radius:14px;padding:16px 20px;
@@ -974,9 +1374,9 @@ def render_summary_panel(
         )
 
 
-# ----------------------------------------------------------------------------
+# ============================================================================
 # Painel de alinhamento de médias (SMA 34/89/179 em 1m + EMA 8 em 30m) com alarme
-# ----------------------------------------------------------------------------
+# ============================================================================
 def render_ma_alignment_panel(ma_df: pd.DataFrame, sound: bool, tol_pct: float) -> None:
     """Mostra ativos em alinhamento de ALTA/BAIXA e dispara alarme apenas em NOVOS sinais
     (transição) de ativos ao vivo."""
@@ -1032,9 +1432,9 @@ def render_ma_alignment_panel(ma_df: pd.DataFrame, sound: bool, tol_pct: float) 
     )
 
 
-# ----------------------------------------------------------------------------
+# ============================================================================
 # Gráficos RSI
-# ----------------------------------------------------------------------------
+# ============================================================================
 def fmt_price(ticker: str, price: float) -> str:
     if pd.isna(price):
         return "-"
@@ -1150,9 +1550,9 @@ def build_group_figure(tickers, data_map, candles: int, ncols: int) -> go.Figure
     return fig
 
 
-# ----------------------------------------------------------------------------
+# ============================================================================
 # Aba 1 — Dashboard Viés Macro
-# ----------------------------------------------------------------------------
+# ============================================================================
 def render_dashboard(
     rsi_len: int,
     ma_len: int,
@@ -1413,9 +1813,9 @@ def render_dashboard(
             stretch(st.plotly_chart, fig, key=f"chart_{group}", config={"displayModeBar": False})
 
 
-# ----------------------------------------------------------------------------
+# ============================================================================
 # Aba 2 — GEX
-# ----------------------------------------------------------------------------
+# ============================================================================
 @st.cache_data(ttl=GEX_REFRESH_S - 5, show_spinner=False)
 def load_gex(
     symbols: Tuple[str, ...],
@@ -1424,7 +1824,7 @@ def load_gex(
     window_pct: float,
     rate: float,
 ) -> Dict[str, dict]:
-    return gex.calculate_many(
+    return gex_calculate_many(
         list(symbols),
         r=rate,
         max_expirations=max_expirations,
@@ -1510,7 +1910,7 @@ def render_gex(
         st.info("Selecione ao menos um ativo na barra lateral (seção GEX).")
         return
 
-    weight_mode = gex.WEIGHT_VOLUME if weight_label.startswith("Volume") else gex.WEIGHT_OI
+    weight_mode = WEIGHT_VOLUME if weight_label.startswith("Volume") else WEIGHT_OI
     with st.spinner("Calculando GEX (cadeia de opções)..."):
         results = load_gex(tuple(symbols), int(max_expirations), weight_mode, float(window_pct), float(rate))
 
@@ -1526,7 +1926,7 @@ def render_gex(
             "Vencimentos": exps[0] if len(exps) == 1 else f"{exps[0]} → {exps[-1]}",
             "Contratos": r["n_contracts"],
             "GEX Total ($M)": r["gex_total"] / 1e6,
-            "Regime": gex.gex_regime(r["gex_total"]),
+            "Regime": gex_regime(r["gex_total"]),
             "Call Wall": r["call_wall"],
             "Put Wall": r["put_wall"],
             "Zero Gamma": zg,
@@ -1568,16 +1968,16 @@ def render_gex(
         )
 
     st.caption(
-        f"GEX = ±Gamma(BSM) × {'Volume' if weight_mode == gex.WEIGHT_VOLUME else 'Open Interest'} × 100 × S² × 0,01 "
+        f"GEX = ±Gamma(BSM) × {'Volume' if weight_mode == WEIGHT_VOLUME else 'Open Interest'} × 100 × S² × 0,01 "
         "(US$ por 1% de movimento; calls +, puts −). CW/PW = strike de maior GEX de calls / puts; "
         "ZG = spot em que o GEX líquido muda de sinal. Vencimentos já encerrados (após 16:00 ET) são ignorados. "
         "É um proxy: não mede o posicionamento real dos dealers, e os dados do Yahoo têm atraso."
     )
 
 
-# ----------------------------------------------------------------------------
+# ============================================================================
 # Main
-# ----------------------------------------------------------------------------
+# ============================================================================
 def _fragment(fn, every):
     """Fragmento com auto-refresh opcional (every=None => só reroda por interação)."""
     return st.fragment(run_every=every)(fn)
@@ -1639,7 +2039,7 @@ def main() -> None:
         gex_exp = st.slider("Vencimentos (1 = 0DTE / mais próximo)", min_value=1, max_value=6, value=1)
         gex_weight = st.radio("Ponderação", ["Volume intradiário", "Open Interest"], index=0)
         gex_window = st.slider("Janela de strikes (± % do spot)", min_value=3, max_value=20, value=10)
-        gex_rate = st.number_input("Taxa livre de risco (% a.a.)", 0.0, 15.0, gex.DEFAULT_RATE * 100, step=0.25) / 100.0
+        gex_rate = st.number_input("Taxa livre de risco (% a.a.)", 0.0, 15.0, DEFAULT_RATE * 100, step=0.25) / 100.0
         gex_auto = st.checkbox(f"Auto-atualizar GEX ({GEX_REFRESH_S}s)", value=False)
 
         if stretch(st.button, "Atualizar Agora"):
