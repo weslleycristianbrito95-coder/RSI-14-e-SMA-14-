@@ -1,9 +1,10 @@
 """
-Viés Macro 15M — RSI vs SMA, Risk Sentiment Score (RSS), BOP/RSI 5m e GEX intradiário.
+Viés Macro 15M — RSI vs SMA, Risk Sentiment Score (RSS), BOP/RSI 5m, alinhamento de médias 1m e GEX intradiário.
 
 Abas:
   1. Viés Macro 15M : RSI(14) vs SMA(20) em 15m, EMA8 30m, VWAP RTH 1m, Z-Scores, RSS_t,
-                      BOP(14) 5m, RSI(14) 5m, EMA20 do BOP 5m e EMA20 do RSI 15m.
+                      BOP(14) 5m, RSI(14) 5m, EMA20 do BOP 5m e EMA20 do RSI 15m,
+                      + painel de ALINHAMENTO DE MÉDIAS (SMA 34/89/179 em 1m + EMA8 30m) com alarme.
   2. GEX            : Gamma Exposure por volume/OI (Call Wall, Put Wall, Zero Gamma).
 
 Placar estatístico (cards, placar 0-100 e RSS): considera SOMENTE ativos "ao vivo",
@@ -14,8 +15,17 @@ O placar 0-100 é a média simples de 8 breadths: RSI vs média (15m), preço vs
 preço vs VWAP RTH (1m), Z-Score de retorno (20d), BOP vs 0 (5m), RSI vs 50 (5m),
 BOP vs EMA20 (5m) e RSI vs EMA20 (15m). O RSS usa apenas os Z-Scores.
 
+Painel de alinhamento de médias (todos os ativos, leitura sem inversão):
+  ALTA  : preço > SMA34 > SMA89 > SMA179 (1m), espaçamentos aproximadamente iguais
+          (|Gap34-89 − Gap89-179| ÷ média dos gaps ≤ tolerância ajustável na sidebar)
+          e preço + as 3 SMAs acima da EMA8 do gráfico de 30m.
+  BAIXA : espelho (preço < SMA34 < SMA89 < SMA179, tudo abaixo da EMA8 30m).
+  O alarme dispara na transição para o sinal, apenas para ativos ao vivo.
+
 Executar:  streamlit run app.py
 """
+import io
+import wave
 from datetime import datetime, time
 from typing import Dict, List, Tuple
 
@@ -118,6 +128,10 @@ RTH_CLOSE_ET = time(16, 0)
 MACRO_REFRESH_S = 30
 GEX_REFRESH_S = 60
 
+# Alinhamento de médias (gráfico de 1m)
+SMA_FAST, SMA_MID, SMA_SLOW = 34, 89, 179
+MA_TOL_DEFAULT = 25.0   # tolerância (%) padrão da diferença entre os dois espaçamentos (ajustável na sidebar)
+
 # Atraso máximo (min) da última barra de 1m para o ativo entrar no placar estatístico
 MAX_DATA_DELAY_MIN = 1.0
 BAR_DURATION_S = 60.0  # uma barra rotulada 10:00 só fecha às 10:01
@@ -193,6 +207,14 @@ def hl_live(v):
     return ""
 
 
+def hl_signal(v):
+    if v == "ALTA":
+        return f"background-color: rgba(16,185,129,0.25); color: {UP}; font-weight: bold;"
+    if v == "BAIXA":
+        return f"background-color: rgba(239,68,68,0.25); color: {DOWN}; font-weight: bold;"
+    return ""
+
+
 # ----------------------------------------------------------------------------
 # Cálculos
 # ----------------------------------------------------------------------------
@@ -246,6 +268,81 @@ def compute_5m_metrics(
     if sign < 0:
         rsi5 = 100.0 - rsi5
     return float(bop.iloc[-1]), float(bop_ema.iloc[-1]), float(rsi5.iloc[-1])
+
+
+def compute_sma_stack_1m(
+    df_1m: pd.DataFrame, now_ny: pd.Timestamp, closed_only: bool
+) -> Tuple[float, float, float, float]:
+    """(último Close, SMA34, SMA89, SMA179) em candles de 1m. NaN se faltar histórico."""
+    nan4 = (np.nan, np.nan, np.nan, np.nan)
+    if df_1m is None or df_1m.empty or "Close" not in df_1m.columns:
+        return nan4
+    d = df_1m.dropna(subset=["Close"]).copy()
+    if d.empty:
+        return nan4
+    d = _normalize_tz(d, TIMEZONE_NY)
+    if closed_only:
+        d = d[d.index < now_ny.floor("min")]  # descarta a barra de 1m em formação
+    closes = d["Close"].astype(float)
+    if len(closes) < SMA_SLOW:
+        return nan4
+
+    def sma(n: int) -> float:
+        return float(closes.rolling(n).mean().iloc[-1])
+
+    return float(closes.iloc[-1]), sma(SMA_FAST), sma(SMA_MID), sma(SMA_SLOW)
+
+
+def classify_ma_alignment(
+    price: float, s34: float, s89: float, s179: float, ema30: float, tol_pct: float
+) -> Dict[str, object]:
+    """ALTA : preço > SMA34 > SMA89 > SMA179, espaçamentos ~iguais, preço e SMAs > EMA8 30m.
+    BAIXA: espelho. Espaçamento ~igual: |g1-g2| / média(g1,g2) <= tol_pct/100."""
+    out: Dict[str, object] = {
+        "signal": "SEM DADOS", "order": "-", "spacing": "-", "ema": "-",
+        "g1": np.nan, "g2": np.nan, "dev": np.nan,
+    }
+    if not np.all(np.isfinite([price, s34, s89, s179, ema30])):
+        return out
+    g1, g2 = s34 - s89, s89 - s179
+    out.update(g1=g1, g2=g2)
+
+    if price > s34 > s89 > s179:
+        side = "ALTA"
+    elif price < s34 < s89 < s179:
+        side = "BAIXA"
+    else:
+        out.update(signal="-", order="✗")
+        return out
+
+    mean_gap = (abs(g1) + abs(g2)) / 2.0           # > 0 garantido pela ordem estrita
+    dev = abs(abs(g1) - abs(g2)) / mean_gap * 100.0
+    levels = [price, s34, s89, s179]
+    ema_ok = min(levels) > ema30 if side == "ALTA" else max(levels) < ema30
+    spacing_ok = dev <= tol_pct
+    out.update(
+        order=side,
+        dev=dev,
+        spacing="✓" if spacing_ok else "✗",
+        ema="✓" if ema_ok else "✗",
+        signal=side if (spacing_ok and ema_ok) else "-",
+    )
+    return out
+
+
+def _beep_wav(freq: float = 880.0, dur: float = 0.22, repeats: int = 3, sr: int = 22050) -> bytes:
+    """Gera um WAV mono com `repeats` bipes, em memória."""
+    t = np.linspace(0, dur, int(sr * dur), endpoint=False)
+    tone = (0.5 * np.sin(2 * np.pi * freq * t) * 32767).astype(np.int16)
+    gap = np.zeros(int(sr * 0.12), dtype=np.int16)
+    pcm = np.concatenate([np.concatenate([tone, gap]) for _ in range(repeats)])
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm.tobytes())
+    return buf.getvalue()
 
 
 def _vs(a, b) -> str:
@@ -379,7 +476,7 @@ def build_rss_contribution_figure(
 ) -> go.Figure:
     """Barras verticais: negativos à esquerda e positivos à direita.
     Em cada grupo, maior magnitude direcional primeiro.
-    Altura da barra = contribuição ao RSS (`value_col`); rótulo = somente o Z direcional (s_i·Z_i).
+    Altura da barra = contribuição ao RSS (`value_col`); rótulo = somente o Z direcional (s_i·Z).
     `value_col`: "Contrib. Pond." (ponderado) ou "Contrib. s/ Pond." (sem ponderação)."""
     names = _center_out_order(detail_df)
     ordered = detail_df.set_index("Ativo").loc[names].reset_index()
@@ -561,7 +658,8 @@ def fetch_and_process_data(
     raw_intraday_15m = _safe_download(list(tickers), period="10d", interval="15m", prepost=include_extended)
     raw_intraday_30m = _safe_download(list(tickers), period="10d", interval="30m", prepost=include_extended)
     raw_intraday_5m = _safe_download(list(tickers), period="5d", interval="5m", prepost=include_extended)
-    # 1m para TODOS os ativos: serve à VWAP (que já filtra RTH internamente) e à checagem de atraso.
+    # 1m para TODOS os ativos: serve à VWAP (que já filtra RTH internamente), às SMAs 34/89/179
+    # e à checagem de atraso.
     raw_intraday_1m = _safe_download(list(tickers), period="2d", interval="1m", prepost=include_extended)
 
     if raw_intraday_15m.empty:
@@ -618,6 +716,7 @@ def fetch_and_process_data(
                     z_amp = zscore_last(log_range_return(df_z["High"], df_z["Low"]), Z_WINDOW)
 
             above_ema8_30m = np.nan
+            ema8_30m_level = np.nan  # nível bruto da EMA8 30m (sem inversão), usado no alinhamento de médias
             df_30m = _extract_ticker_df(raw_intraday_30m, ticker, len(tickers))
             if not df_30m.empty and "Close" in df_30m.columns:
                 df_30m = df_30m.dropna(subset=["Close"]).copy()
@@ -633,6 +732,8 @@ def fetch_and_process_data(
                             .iloc[-1]
                         )
                         last_close_30m = df_30m["Close"].iloc[-1]
+                        if pd.notna(ema8_30m):
+                            ema8_30m_level = float(ema8_30m)
                         if pd.notna(ema8_30m) and pd.notna(last_close_30m):
                             raw_above = bool(last_close_30m > ema8_30m)
                             above_ema8_30m = (not raw_above) if is_inverted else raw_above
@@ -642,6 +743,7 @@ def fetch_and_process_data(
             vwap_rth, above_vwap_rth = calculate_rth_anchored_vwap(
                 ticker, df_1m, now_ny=now_ny, closed_only=closed_only, is_inverted=is_inverted
             )
+            px_1m, sma34_1m, sma89_1m, sma179_1m = compute_sma_stack_1m(df_1m, now_ny, closed_only)
 
             # BOP(14), EMA20 do BOP e RSI(14) em 5m (com leitura invertida p/ VIX, DXY, IEF, SHY)
             df_5m = _extract_ticker_df(raw_intraday_5m, ticker, len(tickers))
@@ -697,6 +799,13 @@ def fetch_and_process_data(
             df["BOP_5m"] = bop_5m
             df["BOP_EMA_5m"] = bop_ema_5m
             df["RSI_5m"] = rsi_5m
+            # Alinhamento de médias (1m) + EMA8 30m (valores brutos; a classificação é feita na renderização
+            # para que a tolerância da sidebar não invalide o cache)
+            df["Px_1m"] = px_1m
+            df["SMA34_1m"] = sma34_1m
+            df["SMA89_1m"] = sma89_1m
+            df["SMA179_1m"] = sma179_1m
+            df["EMA8_30m_Lvl"] = ema8_30m_level
             processed[ticker] = df
         except Exception:
             continue
@@ -866,6 +975,64 @@ def render_summary_panel(
 
 
 # ----------------------------------------------------------------------------
+# Painel de alinhamento de médias (SMA 34/89/179 em 1m + EMA 8 em 30m) com alarme
+# ----------------------------------------------------------------------------
+def render_ma_alignment_panel(ma_df: pd.DataFrame, sound: bool, tol_pct: float) -> None:
+    """Mostra ativos em alinhamento de ALTA/BAIXA e dispara alarme apenas em NOVOS sinais
+    (transição) de ativos ao vivo."""
+    live_sig = ma_df[(ma_df["Ao vivo"] == "SIM") & (ma_df["Sinal"].isin(["ALTA", "BAIXA"]))]
+    current = set(zip(live_sig["Ativo"], live_sig["Sinal"]))
+    prev = st.session_state.get("ma_alarm_active", set())
+    new_events = sorted(current - prev)
+    st.session_state["ma_alarm_active"] = current
+
+    st.subheader(f"Alinhamento de médias · SMA {SMA_FAST}/{SMA_MID}/{SMA_SLOW} (1m) + EMA {EMA_30M_PERIOD} (30m)")
+    ca, cb = st.columns(2)
+    for col, side, color in ((ca, "ALTA", UP), (cb, "BAIXA", DOWN)):
+        names = live_sig.loc[live_sig["Sinal"] == side, "Ativo"].tolist()
+        col.markdown(
+            f'<div class="vm-card"><div class="vm-card-title">Alinhamento de {side}</div>'
+            f'<div class="vm-pct" style="color:{color}">{len(names)}</div>'
+            f'<div class="vm-card-sub">{", ".join(names) if names else "nenhum ativo ao vivo"}</div></div>',
+            unsafe_allow_html=True,
+        )
+
+    if new_events:
+        for asset, side in new_events:
+            st.toast(f"{asset}: alinhamento de {side}", icon="🟢" if side == "ALTA" else "🔴")
+        if sound:
+            try:
+                st.audio(_beep_wav(), format="audio/wav", autoplay=True)
+            except TypeError:  # versão antiga do Streamlit sem o parâmetro autoplay
+                st.audio(_beep_wav(), format="audio/wav")
+
+    with st.expander("Detalhe por ativo (todos)", expanded=bool(len(live_sig))):
+        styled = _style_map(ma_df.style, hl_signal, ["Sinal"])
+        styled = _style_map(styled, hl_live, ["Ao vivo"])
+        styled = styled.format({
+            "Preço 1m": "{:,.4f}",
+            f"SMA {SMA_FAST}": "{:,.4f}",
+            f"SMA {SMA_MID}": "{:,.4f}",
+            f"SMA {SMA_SLOW}": "{:,.4f}",
+            f"EMA {EMA_30M_PERIOD} (30m)": "{:,.4f}",
+            f"Gap {SMA_FAST}-{SMA_MID}": "{:+,.4f}",
+            f"Gap {SMA_MID}-{SMA_SLOW}": "{:+,.4f}",
+            "Dif. espaçamento (%)": "{:.1f}",
+        }, na_rep="-")
+        stretch(st.dataframe, styled, hide_index=True)
+
+    st.caption(
+        f"ALTA = preço > SMA{SMA_FAST} > SMA{SMA_MID} > SMA{SMA_SLOW} (candles de 1m) com espaçamentos aproximadamente "
+        f"iguais (|Gap{SMA_FAST}-{SMA_MID} − Gap{SMA_MID}-{SMA_SLOW}| ÷ média dos dois ≤ {tol_pct:g}%, ajustável na sidebar) "
+        f"e preço + as 3 SMAs acima da EMA {EMA_30M_PERIOD} do gráfico de 30m. BAIXA = o espelho. "
+        "Leitura sem inversão (VIX, DXY, IEF e SHY usam o preço bruto). "
+        "O alarme dispara só na transição para o sinal e apenas para ativos ao vivo; "
+        "navegadores podem bloquear o som até você interagir com a página. "
+        "Nas primeiras ~3 h do pregão de ações/ETFs a SMA179 inclui barras do dia anterior (gap de abertura)."
+    )
+
+
+# ----------------------------------------------------------------------------
 # Gráficos RSI
 # ----------------------------------------------------------------------------
 def fmt_price(ticker: str, price: float) -> str:
@@ -995,6 +1162,8 @@ def render_dashboard(
     ncols: int,
     rss_weights: Dict[str, float],
     max_delay: float,
+    ma_tol: float,
+    ma_sound: bool,
 ) -> None:
     try:
         with st.spinner("Atualizando cotações..."):
@@ -1006,6 +1175,7 @@ def render_dashboard(
         return
 
     rows = []
+    ma_rows = []
     rss_inputs = []
     acima_count = 0
     ema30m_above_count = 0
@@ -1028,6 +1198,28 @@ def render_dashboard(
         age_s = data_age_seconds(last["Last_1m_UTC"], now_utc)
         live = is_live(age_s, max_delay)
         live_total += int(live)
+
+        # Alinhamento de médias (1m) + EMA8 30m — leitura sem inversão
+        ma = classify_ma_alignment(
+            float(last["Px_1m"]), float(last["SMA34_1m"]), float(last["SMA89_1m"]),
+            float(last["SMA179_1m"]), float(last["EMA8_30m_Lvl"]), ma_tol,
+        )
+        ma_rows.append({
+            "Ativo": label(ticker),
+            "Ao vivo": "SIM" if live else "NÃO",
+            "Preço 1m": float(last["Px_1m"]),
+            f"SMA {SMA_FAST}": float(last["SMA34_1m"]),
+            f"SMA {SMA_MID}": float(last["SMA89_1m"]),
+            f"SMA {SMA_SLOW}": float(last["SMA179_1m"]),
+            f"EMA {EMA_30M_PERIOD} (30m)": float(last["EMA8_30m_Lvl"]),
+            f"Gap {SMA_FAST}-{SMA_MID}": ma["g1"],
+            f"Gap {SMA_MID}-{SMA_SLOW}": ma["g2"],
+            "Dif. espaçamento (%)": ma["dev"],
+            "Ordem": ma["order"],
+            "Espaçamento": ma["spacing"],
+            f"vs EMA {EMA_30M_PERIOD} 30m": ma["ema"],
+            "Sinal": ma["signal"],
+        })
 
         is_above, was_above = bool(last["Acima_Media"]), bool(prev["Acima_Media"])
         acima_count += int(is_above and live)
@@ -1136,6 +1328,10 @@ def render_dashboard(
         "O placar 0–100 é a média simples de 8 breadths (RSI vs média 15m, EMA 8 30m, VWAP, Z-Score, "
         "BOP vs 0, RSI 5m vs 50, BOP vs EMA20, RSI vs EMA20 15m); os cards de BOP/RSI não entram no RSS."
     )
+
+    # Painel de alinhamento de médias (não entra no placar 0-100 nem no RSS)
+    if ma_rows:
+        render_ma_alignment_panel(pd.DataFrame(ma_rows), ma_sound, ma_tol)
 
     if not rss_detail_df.empty:
         with st.expander("Detalhe e Contribuição do Risk Sentiment Score (RSS_t)"):
@@ -1405,6 +1601,17 @@ def main() -> None:
         candles_chart = st.slider("Candles visíveis no gráfico", min_value=30, max_value=150, value=78)
         ncols = st.slider("Colunas de gráficos", min_value=2, max_value=4, value=3)
 
+        st.header("Alinhamento de médias (1m)")
+        ma_tol = st.slider(
+            "Tolerância de espaçamento (%)", min_value=1.0, max_value=100.0,
+            value=MA_TOL_DEFAULT, step=1.0,
+            help=(
+                f"Diferença máxima entre (SMA{SMA_FAST}−SMA{SMA_MID}) e (SMA{SMA_MID}−SMA{SMA_SLOW}), "
+                "relativa à média dos dois. Menor = exige médias mais igualmente espaçadas (sinal mais raro)."
+            ),
+        )
+        ma_sound = st.checkbox("Alarme sonoro", value=True)
+
         st.header("Pesos RSS_t (w_i)")
         weight_mode = st.radio(
             "Esquema de pesos",
@@ -1441,6 +1648,7 @@ def main() -> None:
     macro_args = (
         int(rsi_len), int(ma_len), include_extended, closed_only,
         candles_chart, ncols, rss_weights, float(max_delay),
+        float(ma_tol), bool(ma_sound),
     )
     gex_args = (gex_symbols, int(gex_exp), gex_weight, gex_window / 100.0, float(gex_rate))
 
