@@ -19,6 +19,9 @@ Melhorias de precisão em relação a um BSM "simples":
   7. Fallback automático para Open Interest se o volume do dia vier zerado (mercado fechado/pré),
      sinalizado em r["error"] como aviso (o app mostra em "Avisos").
   8. Download das cadeias em paralelo (ThreadPoolExecutor), por vencimento e por símbolo.
+  9. Robustez contra Yahoo: vencimentos buscados com retry/backoff e serializados por lock
+     (evita 429 e corrida de cookie/crumb); erros reais são reportados em vez de
+     virarem "sem vencimentos disponíveis".
 
 GEX (US$ por 1% de movimento) = ± Gamma(BSM) × peso × 100 × S² × 0,01  (calls +, puts −).
 É um proxy: não mede o posicionamento real dos dealers, e os dados do Yahoo têm atraso.
@@ -32,6 +35,9 @@ Chaves retornadas por símbolo:
 from __future__ import annotations
 
 import math
+import random
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Tuple
 
@@ -60,7 +66,15 @@ YEAR_S = 365.0 * 24.0 * 3600.0
 T_FLOOR = 15.0 * 60.0 / YEAR_S          # 15 min
 MIN_IV, MAX_IV = 0.02, 3.0
 GRID_POINTS = 161
-MAX_WORKERS = 6
+
+# Concorrência reduzida para não tomar rate limit do Yahoo
+MAX_SYMBOL_WORKERS = 3
+MAX_CHAIN_WORKERS = 3
+YF_RETRIES = 4
+YF_BACKOFF = 0.8          # segundos; dobra a cada tentativa
+YF_MIN_GAP = 0.15         # espaçamento mínimo entre pedidos de vencimentos
+
+_YF_LOCK = threading.Lock()   # serializa o pedido de vencimentos (cookie/crumb)
 
 # Dividend yield aproximado (a.a.). Ajuste se quiser mais precisão.
 DIVIDEND_YIELD: Dict[str, float] = {
@@ -126,19 +140,74 @@ def gex_regime(gex_total: float) -> str:
 
 def _get_spot(tk: yf.Ticker) -> float:
     try:
-        v = float(tk.fast_info["last_price"])
+        fi = tk.fast_info
+        try:
+            v = float(fi["last_price"])
+        except Exception:
+            v = float(getattr(fi, "last_price"))
         if np.isfinite(v) and v > 0:
             return v
     except Exception:
         pass
-    try:
-        h = tk.history(period="1d", interval="1m")
-        h = h.dropna(subset=["Close"])
-        if not h.empty:
-            return float(h["Close"].iloc[-1])
-    except Exception:
-        pass
+    for kwargs in ({"period": "1d", "interval": "1m"}, {"period": "5d", "interval": "1d"}):
+        try:
+            h = tk.history(**kwargs).dropna(subset=["Close"])
+            if not h.empty:
+                v = float(h["Close"].iloc[-1])
+                if np.isfinite(v) and v > 0:
+                    return v
+        except Exception:
+            continue
     return float("nan")
+
+
+# ----------------------------------------------------------------------------
+# Yahoo: vencimentos e cadeias (com retry)
+# ----------------------------------------------------------------------------
+def _get_expirations(tk: yf.Ticker) -> Tuple[Tuple[str, ...], str]:
+    """Lista de vencimentos com retry/backoff. Retorna (vencimentos, motivo_da_falha)."""
+    last_err = ""
+    for attempt in range(YF_RETRIES):
+        try:
+            with _YF_LOCK:
+                opts = tuple(tk.options or ())
+                time.sleep(YF_MIN_GAP)
+            if opts:
+                return opts, ""
+            last_err = "Yahoo retornou lista vazia de vencimentos (rate limit ou yfinance desatualizado)"
+        except Exception as exc:
+            last_err = f"Yahoo: {type(exc).__name__}: {exc}"
+        # limpa o cache interno para forçar novo download na próxima tentativa
+        for attr in ("_expirations", "_options"):
+            try:
+                setattr(tk, attr, {})
+            except Exception:
+                pass
+        time.sleep(YF_BACKOFF * (2 ** attempt) + random.uniform(0, 0.3))
+    return (), last_err[:160]
+
+
+def _open_expirations(options: Tuple[str, ...], now_ny: pd.Timestamp) -> List[str]:
+    out = []
+    for e in options:
+        try:
+            if pd.Timestamp(e).tz_localize(TZ_NY) + pd.Timedelta(hours=16) > now_ny:
+                out.append(e)
+        except Exception:
+            continue
+    return out
+
+
+def _fetch_chain(tk: yf.Ticker, exp: str):
+    last = None
+    for attempt in range(YF_RETRIES):
+        try:
+            ch = tk.option_chain(exp)
+            return exp, ch.calls, ch.puts
+        except Exception as exc:
+            last = exc
+            time.sleep(YF_BACKOFF * (2 ** attempt) + random.uniform(0, 0.3))
+    raise last  # type: ignore[misc]
 
 
 # ----------------------------------------------------------------------------
@@ -256,119 +325,4 @@ def aggregate(contracts: pd.DataFrame, spot: float, r: float, q: float, window_p
 # ----------------------------------------------------------------------------
 # Download + cálculo por símbolo
 # ----------------------------------------------------------------------------
-def _empty(symbol: str, error: str = "") -> dict:
-    return {
-        "symbol": symbol, "spot": float("nan"),
-        "call_wall": float("nan"), "put_wall": float("nan"), "zero_gamma": float("nan"),
-        "gex_total": 0.0, "by_strike": pd.DataFrame(columns=["call", "put"]),
-        "expirations": [], "n_contracts": 0, "error": error,
-        "by_expiry": {}, "profile": pd.DataFrame(columns=["spot", "gex"]),
-        "weight_used": "", "dte_days": float("nan"),
-    }
-
-
-def _open_expirations(options: Tuple[str, ...], now_ny: pd.Timestamp) -> List[str]:
-    out = []
-    for e in options:
-        if pd.Timestamp(e).tz_localize(TZ_NY) + pd.Timedelta(hours=16) > now_ny:
-            out.append(e)
-    return out
-
-
-def _fetch_chain(tk: yf.Ticker, exp: str):
-    ch = tk.option_chain(exp)
-    return exp, ch.calls, ch.puts
-
-
-def calculate_one(
-    symbol: str,
-    r: float = DEFAULT_RATE,
-    max_expirations: int = 1,
-    weight_mode: str = WEIGHT_VOLUME,
-    window_pct: float = 0.10,
-    pool: Optional[ThreadPoolExecutor] = None,
-) -> dict:
-    res = _empty(symbol)
-    try:
-        tk = yf.Ticker(symbol)
-        now_ny = pd.Timestamp.now(tz=TZ_NY)
-        exps = _open_expirations(tuple(tk.options or ()), now_ny)[: max(1, int(max_expirations))]
-        if not exps:
-            res["error"] = "sem vencimentos disponíveis"
-            return res
-        spot = _get_spot(tk)
-        if not np.isfinite(spot) or spot <= 0:
-            res["error"] = "spot indisponível"
-            return res
-
-        own_pool = pool is None
-        ex = pool or ThreadPoolExecutor(max_workers=MAX_WORKERS)
-        try:
-            chains = list(ex.map(lambda e: _fetch_chain(tk, e), exps))
-        finally:
-            if own_pool:
-                ex.shutdown(wait=False)
-
-        q = DIVIDEND_YIELD.get(symbol, 0.0)
-        pieces = []
-        for exp, calls, puts in chains:
-            T = years_to_close(exp, now_ny)
-            d = prepare_expiry(calls, puts, spot, T, r, q, window_pct)
-            if d.empty:
-                continue
-            d["T"] = T
-            d["exp"] = exp
-            pieces.append(d)
-        if not pieces:
-            res.update(spot=spot, error="cadeia vazia após filtros (sem cotação/IV válida)")
-            return res
-
-        contracts = pd.concat(pieces, ignore_index=True)
-        notes = []
-        weight_used = WEIGHT_OI if weight_mode == WEIGHT_OI else WEIGHT_VOLUME
-        if weight_used == WEIGHT_VOLUME and contracts["volume"].sum() <= 0:
-            weight_used = WEIGHT_OI
-            notes.append("volume zerado; usando Open Interest")
-        contracts["w"] = contracts["volume"] if weight_used == WEIGHT_VOLUME else contracts["oi"]
-        contracts = contracts[contracts["w"] > 0]
-        if contracts.empty:
-            res.update(spot=spot, expirations=exps, error="sem volume/OI nos strikes da janela")
-            return res
-
-        agg = aggregate(contracts, spot, r, q, window_pct)
-        used = sorted(contracts["exp"].unique())
-        first = pd.Timestamp(used[0]).tz_localize(TZ_NY) + pd.Timedelta(hours=16)
-        dte = max((first - now_ny).total_seconds() / 86400.0, 0.0)
-        if dte > 1.5:
-            notes.append(f"vencimento mais próximo é {used[0]} (não é 0DTE)")
-
-        res.update(agg)
-        res.update(
-            spot=spot, expirations=used, n_contracts=int(len(contracts)),
-            weight_used=weight_used, dte_days=float(dte),
-            error=" / ".join(notes),
-        )
-        return res
-    except Exception as exc:
-        res["error"] = f"{type(exc).__name__}: {exc}"[:160]
-        return res
-
-
-def calculate_many(
-    symbols: List[str],
-    r: float = DEFAULT_RATE,
-    max_expirations: int = 1,
-    weight_mode: str = WEIGHT_VOLUME,
-    window_pct: float = 0.10,
-) -> Dict[str, dict]:
-    """Calcula vários símbolos em paralelo. Preserva a ordem de `symbols`."""
-    symbols = list(dict.fromkeys(symbols))
-    if not symbols:
-        return {}
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as outer, \
-            ThreadPoolExecutor(max_workers=MAX_WORKERS) as inner:
-        futs = {
-            s: outer.submit(calculate_one, s, r, max_expirations, weight_mode, window_pct, inner)
-            for s in symbols
-        }
-        return {s: f.result() for s, f in futs.items()}
+def _empty(symbol: str, error: str
