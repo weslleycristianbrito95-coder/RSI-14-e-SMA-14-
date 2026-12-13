@@ -6,7 +6,10 @@ Abas:
   1. Viés Macro 15M : RSI(14) vs SMA(20) 15m, EMA8 30m, VWAP RTH 1m, Z-Scores,
                       RSS, BOP(14) 5m, RSI(14) 5m, EMA20 do BOP 5m, EMA20 do RSI 15m,
                       alinhamento SMA 34/89/179 (1m) + EMA8 30m com alarme.
-  2. GEX            : Gamma Exposure por volume/OI (Call Wall, Put Wall, Zero Gamma).
+  2. GEX / DEX      : Gamma e Delta Exposure por volume/OI (Call Wall, Put Wall,
+                    Zero Gamma, DEX total/calls/puts). Atualização a cada 5 min.
+                    Cálculo GEX no formato original; se o yfinance retornar
+                    vencimentos vazios, usa a API direta do Yahoo (cookie+crumb).
 
 Placar 0-100 = média de 8 breadths, só com ativos "ao vivo" (última barra de 1m
 dentro do atraso máximo configurável; padrão 3 min). RSS usa só os Z-Scores.
@@ -20,10 +23,15 @@ Dependências: streamlit, yfinance, pandas, numpy, plotly, pytz (scipy opcional)
 """
 from __future__ import annotations
 
+import http.cookiejar
 import io
+import json
 import math
 import random
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 import time as _time
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -37,6 +45,11 @@ from plotly.subplots import make_subplots
 import pytz
 import streamlit as st
 import yfinance as yf
+
+try:  # requests vem com yfinance/streamlit; sem ele usamos urllib (stdlib)
+    import requests as _requests
+except Exception:  # pragma: no cover
+    _requests = None
 
 try:
     from scipy.special import ndtr as _ndtr
@@ -116,7 +129,7 @@ GEX_DEFAULT = ["QQQ", "SPY", "^NDX", "^SPX"]
 RSI_PERIOD, RSI_MA_PERIOD, EMA_30M_PERIOD = 14, 20, 8
 BOP_PERIOD, RSI_5M_PERIOD, EMA_IND_PERIOD, Z_WINDOW = 14, 14, 20, 20
 RTH_OPEN_ET, RTH_CLOSE_ET = time(9, 30), time(16, 0)
-MACRO_REFRESH_S, GEX_REFRESH_S = 30, 60
+MACRO_REFRESH_S, GEX_REFRESH_S = 30, 300  # GEX/DEX: atualização a cada 5 minutos
 SMA_FAST, SMA_MID, SMA_SLOW = 34, 89, 179
 MA_TOL_DEFAULT = 25.0
 MAX_DATA_DELAY_MIN = 3.0   # Yahoo atrasa; 1.0 zerava o placar com frequência
@@ -166,6 +179,15 @@ def bsm_gamma(S, K, T, sigma, r, q):
     return np.exp(-q * T) * np.exp(-0.5 * d1 ** 2) / (SQRT_2PI * S * vol_t)
 
 
+def bsm_delta(S, K, T, sigma, r, q, is_call):
+    """Delta BSM com dividend yield: call = e^{-qT} N(d1); put = -e^{-qT} N(-d1).
+    Já vem com sinal (call +, put -), pronto para o DEX."""
+    vol_t = sigma * np.sqrt(T)
+    d1 = (np.log(S / K) + (r - q + 0.5 * sigma ** 2) * T) / vol_t
+    disc_q = np.exp(-q * T)
+    return np.where(is_call, disc_q * _ndtr(d1), -disc_q * _ndtr(-d1))
+
+
 def bsm_price(S, K, T, sigma, r, q, is_call):
     vol_t = sigma * np.sqrt(T)
     d1 = (np.log(S / K) + (r - q + 0.5 * sigma ** 2) * T) / vol_t
@@ -176,9 +198,9 @@ def bsm_price(S, K, T, sigma, r, q, is_call):
     return np.where(is_call, call, put)
 
 
-def implied_vol(price, S, K, T, r, q, is_call, iters: int = 35) -> np.ndarray:
-    """IV por bisseção vetorizada. 35 iterações: intervalo final ~ (3.0-0.02)/2^35,
-    muito abaixo de qualquer precisão útil de IV; 50 era desperdício."""
+def implied_vol(price, S, K, T, r, q, is_call, iters: int = 50) -> np.ndarray:
+    """IV por bisseção vetorizada (50 iterações, como no código original).
+    NaN quando o preço está fora dos limites do BSM."""
     price = np.asarray(price, dtype=float)
     K = np.asarray(K, dtype=float)
     is_call = np.asarray(is_call, dtype=bool)
@@ -228,25 +250,200 @@ def _gex_get_spot(tk: yf.Ticker) -> float:
     return float("nan")
 
 
-def _gex_get_expirations(tk: yf.Ticker) -> Tuple[Tuple[str, ...], str]:
-    last_err = ""
-    for attempt in range(YF_RETRIES):
+# ---- Yahoo direto (fallback quando tk.options vem vazio) --------------------
+# O yfinance às vezes retorna lista vazia de vencimentos (mudança de
+# cookie/crumb ou rate limit). Este caminho fala direto com a API pública do
+# Yahoo: cookie em fc.yahoo.com + crumb + query2.../v7/finance/options.
+_YAHOO_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+_EXP_CACHE: Dict[str, Tuple[float, Tuple[str, ...], Dict[str, int]]] = {}
+_EXP_CACHE_TTL_S = 900.0          # vencimentos mudam pouco: cache de 15 min
+_DIRECT_CHAIN_CACHE: Dict[Tuple[str, str], Tuple[pd.DataFrame, pd.DataFrame, float]] = {}
+
+
+class _YahooDirect:
+    """Sessão com cookie+crumb para a API de opções do Yahoo.
+
+    Usa requests se disponível; senão urllib + http.cookiejar (stdlib).
+    429/5xx: backoff maior (2, 4, 8, 16s + jitter). 401/403: renova o crumb.
+    """
+
+    def __init__(self):
+        self._crumb: Optional[str] = None
+        self._lock = threading.Lock()
+        if _requests is not None:
+            self._session = _requests.Session()
+            self._session.headers.update({"User-Agent": _YAHOO_UA})
+            self._opener = None
+        else:
+            self._session = None
+            jar = http.cookiejar.CookieJar()
+            self._opener = urllib.request.build_opener(
+                urllib.request.HTTPCookieProcessor(jar))
+
+    def _http_get(self, url: str) -> Tuple[int, str]:
+        if self._session is not None:
+            resp = self._session.get(url, timeout=20)
+            return resp.status_code, resp.text
+        req = urllib.request.Request(url, headers={"User-Agent": _YAHOO_UA})
+        try:
+            with self._opener.open(req, timeout=20) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8", "replace")
+
+    def _ensure_crumb(self, force: bool = False) -> str:
+        with self._lock:
+            if self._crumb and not force:
+                return self._crumb
+            # 1) cookie de sessão (a resposta em si não importa, só o Set-Cookie)
+            try:
+                self._http_get("https://fc.yahoo.com")
+            except Exception:
+                pass
+            # 2) crumb
+            status, text = self._http_get(
+                "https://query1.finance.yahoo.com/v1/test/getcrumb")
+            crumb = (text or "").strip()
+            if status != 200 or not crumb or "<" in crumb:
+                raise RuntimeError(f"crumb do Yahoo falhou (HTTP {status})")
+            self._crumb = crumb
+            return crumb
+
+    def get_options_json(self, symbol: str, date_ts: Optional[int] = None) -> dict:
+        """JSON bruto de query2.../v7/finance/options/{symbol}[?date=ts]."""
+        last_err = ""
+        for attempt in range(YF_RETRIES):
+            crumb = self._ensure_crumb(force=attempt > 0)
+            url = ("https://query2.finance.yahoo.com/v7/finance/options/"
+                   + urllib.parse.quote(symbol, safe="")
+                   + "?crumb=" + urllib.parse.quote(crumb, safe=""))
+            if date_ts:
+                url += f"&date={int(date_ts)}"
+            status, text = self._http_get(url)
+            if status == 200:
+                try:
+                    return json.loads(text)
+                except Exception as exc:
+                    raise RuntimeError(f"resposta do Yahoo não é JSON válido: {exc}")
+            last_err = f"HTTP {status}"
+            if status in (401, 403):
+                self._crumb = None       # força renovar cookie/crumb
+            if status == 429 or status >= 500:
+                _time.sleep(2.0 * (2 ** attempt) + random.uniform(0, 0.5))
+                continue
+            break
+        raise RuntimeError(f"API direta do Yahoo falhou ({last_err})"
+                           + (" — rate limit (429), tente em alguns minutos"
+                              if "429" in last_err else ""))
+
+
+_YAHOO_DIRECT = _YahooDirect()
+
+
+def _exp_ts_to_str(ts: int) -> str:
+    return pd.Timestamp(int(ts), unit="s", tz="UTC").tz_convert(TIMEZONE_NY).strftime("%Y-%m-%d")
+
+
+def _exp_str_to_ts(exp: str) -> int:
+    """Timestamp que o Yahoo espera em ?date= (meia-noite UTC do vencimento)."""
+    return int(pd.Timestamp(exp, tz="UTC").timestamp())
+
+
+def parse_yahoo_options_json(payload: dict) -> dict:
+    """Extrai do JSON da API do Yahoo: vencimentos, spot e cadeias por vencimento.
+
+    Retorna {"expirations": [str], "exp_ts": {exp: ts}, "spot": float,
+             "chains": {exp: (calls_df, puts_df)}} com as mesmas colunas que o
+    yfinance entrega (strike/bid/ask/lastPrice/volume/openInterest/
+    impliedVolatility), para reaproveitar gex_prepare_expiry sem mudanças.
+    """
+    result = ((payload or {}).get("optionChain") or {}).get("result") or []
+    if not result:
+        err = ((payload or {}).get("optionChain") or {}).get("error")
+        raise RuntimeError(f"API do Yahoo sem resultado de opções: {err}")
+    node = result[0] or {}
+    exp_ts: Dict[str, int] = {}
+    for ts in node.get("expirationDates") or []:
+        exp_ts[_exp_ts_to_str(int(ts))] = int(ts)
+    spot = float("nan")
+    quote = node.get("quote") or {}
+    for key in ("regularMarketPrice", "postMarketPrice", "preMarketPrice"):
+        try:
+            v = float(quote.get(key))
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(v) and v > 0:
+            spot = v
+            break
+    chains: Dict[str, Tuple[pd.DataFrame, pd.DataFrame]] = {}
+    for opt in node.get("options") or []:
+        ts = opt.get("expirationDate")
+        if not ts:
+            continue
+        exp = _exp_ts_to_str(int(ts))
+        exp_ts.setdefault(exp, int(ts))
+
+        def _df(rows):
+            rows = rows or []
+            cols = ("strike", "bid", "ask", "lastPrice", "volume",
+                    "openInterest", "impliedVolatility")
+            return pd.DataFrame([{c: r.get(c) for c in cols} for r in rows],
+                                columns=list(cols))
+
+        chains[exp] = (_df(opt.get("calls")), _df(opt.get("puts")))
+    return {"expirations": sorted(exp_ts), "exp_ts": exp_ts,
+            "spot": spot, "chains": chains}
+
+
+def _gex_get_expirations(tk: yf.Ticker, symbol: str):
+    """Vencimentos: cache -> yfinance -> API direta do Yahoo.
+
+    Retorna (vencimentos, exp_ts, spot_direto, fonte, erro). A cadeia do
+    primeiro vencimento vinda da API direta fica em _DIRECT_CHAIN_CACHE.
+    """
+    now = _time.time()
+    cached = _EXP_CACHE.get(symbol)
+    if cached and now - cached[0] < _EXP_CACHE_TTL_S and cached[1]:
+        return cached[1], cached[2], float("nan"), "cache", ""
+
+    erros = []
+    # 1) yfinance (2 tentativas: se vier vazio, o fallback é mais rápido
+    #    do que insistir no caminho que já falhou)
+    for attempt in range(2):
         try:
             with _YF_LOCK:
                 opts = tuple(tk.options or ())
                 _time.sleep(YF_MIN_GAP)
             if opts:
-                return opts, ""
-            last_err = "Yahoo retornou lista vazia de vencimentos (rate limit ou yfinance desatualizado)"
+                exp_ts = {e: _exp_str_to_ts(e) for e in opts}
+                _EXP_CACHE[symbol] = (now, opts, exp_ts)
+                return opts, exp_ts, float("nan"), "yfinance", ""
+            erros.append("yfinance: lista vazia de vencimentos")
         except Exception as exc:
-            last_err = f"Yahoo: {type(exc).__name__}: {exc}"
+            erros.append(f"yfinance: {type(exc).__name__}: {exc}")
         for attr in ("_expirations", "_options"):
             try:
                 setattr(tk, attr, {})
             except Exception:
                 pass
         _time.sleep(YF_BACKOFF * (2 ** attempt) + random.uniform(0, 0.3))
-    return (), last_err[:160]
+
+    # 2) API direta do Yahoo (cookie + crumb)
+    try:
+        with _YF_LOCK:
+            parsed = parse_yahoo_options_json(_YAHOO_DIRECT.get_options_json(symbol))
+            _time.sleep(YF_MIN_GAP)
+        exps = tuple(parsed["expirations"])
+        if not exps:
+            raise RuntimeError("API direta retornou zero vencimentos")
+        for exp, chain in parsed["chains"].items():
+            _DIRECT_CHAIN_CACHE[(symbol, exp)] = (chain[0], chain[1], parsed["spot"])
+        _EXP_CACHE[symbol] = (now, exps, parsed["exp_ts"])
+        return exps, parsed["exp_ts"], parsed["spot"], "api-direta", ""
+    except Exception as exc:
+        erros.append(f"api-direta: {exc}")
+    return (), {}, float("nan"), "", " | ".join(erros)[:220]
 
 
 def _gex_open_expirations(options, now_ny) -> List[str]:
@@ -260,16 +457,34 @@ def _gex_open_expirations(options, now_ny) -> List[str]:
     return out
 
 
-def _gex_fetch_chain(tk, exp):
+def _gex_fetch_chain(tk, symbol: str, exp: str, exp_ts: Dict[str, int]):
+    """Cadeia de um vencimento: cache direto -> yfinance -> API direta."""
+    cached = _DIRECT_CHAIN_CACHE.pop((symbol, exp), None)
+    if cached is not None:
+        return exp, cached[0], cached[1]
     last = None
-    for attempt in range(YF_RETRIES):
+    for attempt in range(2):
         try:
             ch = tk.option_chain(exp)
-            return exp, ch.calls, ch.puts
+            if ch is not None and (not ch.calls.empty or not ch.puts.empty):
+                return exp, ch.calls, ch.puts
+            last = RuntimeError("yfinance retornou cadeia vazia")
         except Exception as exc:
             last = exc
-            _time.sleep(YF_BACKOFF * (2 ** attempt) + random.uniform(0, 0.3))
-    raise last
+        _time.sleep(YF_BACKOFF * (2 ** attempt) + random.uniform(0, 0.3))
+    try:
+        with _YF_LOCK:
+            parsed = parse_yahoo_options_json(
+                _YAHOO_DIRECT.get_options_json(symbol, exp_ts.get(exp) or _exp_str_to_ts(exp)))
+            _time.sleep(YF_MIN_GAP)
+        chain = parsed["chains"].get(exp)
+        if chain is None and parsed["chains"]:
+            chain = next(iter(parsed["chains"].values()))
+        if chain is not None:
+            return exp, chain[0], chain[1]
+        raise RuntimeError("API direta sem cadeia para o vencimento")
+    except Exception as exc:
+        raise RuntimeError(f"cadeia {exp}: yfinance falhou ({last}); api-direta falhou ({exc})")
 
 
 _NUM_COLS = ("strike", "bid", "ask", "lastPrice", "volume", "openInterest", "impliedVolatility")
@@ -322,11 +537,20 @@ def gex_aggregate(contracts, spot, r, q, window_pct) -> dict:
     T = contracts["T"].to_numpy(dtype=float)
     sign = np.where(contracts["is_call"].to_numpy(dtype=bool), 1.0, -1.0)
     sw = sign * contracts["w"].to_numpy(dtype=float) * 100.0
+    # GEX (original): ±Gamma × peso × 100 × S² × 0,01  (calls +, puts -)
     gex_c = bsm_gamma(spot, K, T, iv, r, q) * sw * spot ** 2 * 0.01
-    tab = contracts.assign(gex=gex_c)
+    # DEX: delta BSM já com sinal (call +, put -) × peso × 100 × spot (US$)
+    is_call = contracts["is_call"].to_numpy(dtype=bool)
+    dex_c = (bsm_delta(spot, K, T, iv, r, q, is_call)
+             * contracts["w"].to_numpy(dtype=float) * 100.0 * spot)
+    tab = contracts.assign(gex=gex_c, dex=dex_c)
     by_strike = (tab.assign(side=np.where(tab["is_call"], "call", "put"))
                  .pivot_table(index="strike", columns="side", values="gex", aggfunc="sum", fill_value=0.0)
                  .reindex(columns=["call", "put"], fill_value=0.0).sort_index())
+    dex_by_strike = (tab.assign(side=np.where(tab["is_call"], "dex_call", "dex_put"))
+                     .pivot_table(index="strike", columns="side", values="dex", aggfunc="sum", fill_value=0.0)
+                     .reindex(columns=["dex_call", "dex_put"], fill_value=0.0).sort_index())
+    by_strike = by_strike.join(dex_by_strike, how="outer").fillna(0.0).sort_index()
     by_expiry = tab.groupby("exp")["gex"].sum().to_dict()
     calls_up = by_strike.loc[by_strike.index >= spot, "call"]
     puts_dn = by_strike.loc[by_strike.index <= spot, "put"]
@@ -349,14 +573,18 @@ def gex_aggregate(contracts, spot, r, q, window_pct) -> dict:
             "call_wall": call_wall, "put_wall": put_wall,
             "zero_gamma": zero_gamma_from_profile(grid, prof, spot),
             "gex_total": float(gex_c.sum()),
+            "dex_total": float(dex_c.sum()),
+            "dex_call_total": float(dex_c[is_call].sum()),
+            "dex_put_total": float(dex_c[~is_call].sum()),
             "profile": pd.DataFrame({"spot": grid, "gex": prof})}
 
 
 def _gex_empty(symbol, error="") -> dict:
     return {"symbol": symbol, "spot": float("nan"), "call_wall": float("nan"),
             "put_wall": float("nan"), "zero_gamma": float("nan"), "gex_total": 0.0,
-            "by_strike": pd.DataFrame(columns=["call", "put"]), "expirations": [],
-            "n_contracts": 0, "error": error, "by_expiry": {},
+            "by_strike": pd.DataFrame(columns=["call", "put", "dex_call", "dex_put"]),
+            "expirations": [], "n_contracts": 0, "error": error, "by_expiry": {},
+            "dex_total": 0.0, "dex_call_total": 0.0, "dex_put_total": 0.0, "source": "",
             "profile": pd.DataFrame(columns=["spot", "gex"]), "weight_used": "",
             "dte_days": float("nan")}
 
@@ -367,7 +595,7 @@ def gex_calculate_one(symbol, r=DEFAULT_RATE, max_expirations=1, weight_mode=WEI
     try:
         tk = yf.Ticker(symbol)
         now_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
-        all_exps, exp_err = _gex_get_expirations(tk)
+        all_exps, exp_ts, spot_direto, fonte, exp_err = _gex_get_expirations(tk, symbol)
         if not all_exps:
             res["error"] = exp_err or "Yahoo não retornou vencimentos"
             return res
@@ -376,14 +604,15 @@ def gex_calculate_one(symbol, r=DEFAULT_RATE, max_expirations=1, weight_mode=WEI
             res["error"] = "todos os vencimentos retornados já expiraram"
             return res
         exps = open_exps[:max(1, int(max_expirations))]
-        spot = _gex_get_spot(tk)
+        # spot da API direta (se veio) evita uma chamada extra ao Yahoo
+        spot = spot_direto if np.isfinite(spot_direto) and spot_direto > 0 else _gex_get_spot(tk)
         if not np.isfinite(spot) or spot <= 0:
             res["error"] = "spot indisponível"
             return res
         own_pool = pool is None
         ex = pool or ThreadPoolExecutor(max_workers=MAX_CHAIN_WORKERS)
         try:
-            chains = list(ex.map(lambda e: _gex_fetch_chain(tk, e), exps))
+            chains = list(ex.map(lambda e: _gex_fetch_chain(tk, symbol, e, exp_ts), exps))
         finally:
             if own_pool:
                 ex.shutdown(wait=False)
@@ -401,6 +630,8 @@ def gex_calculate_one(symbol, r=DEFAULT_RATE, max_expirations=1, weight_mode=WEI
             return res
         contracts = pd.concat(pieces, ignore_index=True)
         notes = []
+        if fonte == "api-direta":
+            notes.append("vencimentos via API direta do Yahoo (yfinance retornou vazio)")
         weight_used = WEIGHT_OI if weight_mode == WEIGHT_OI else WEIGHT_VOLUME
         if weight_used == WEIGHT_VOLUME and contracts["volume"].sum() <= 0:
             weight_used = WEIGHT_OI
@@ -418,7 +649,8 @@ def gex_calculate_one(symbol, r=DEFAULT_RATE, max_expirations=1, weight_mode=WEI
             notes.append(f"vencimento mais próximo é {used[0]} (não é 0DTE)")
         res.update(agg)
         res.update(spot=spot, expirations=used, n_contracts=int(len(contracts)),
-                   weight_used=weight_used, dte_days=float(dte), error=" / ".join(notes))
+                   weight_used=weight_used, dte_days=float(dte), source=fonte,
+                   error=" / ".join(notes))
         return res
     except Exception as exc:
         res["error"] = f"{type(exc).__name__}: {exc}"[:160]
@@ -1357,7 +1589,7 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
 # ============================================================================
 # Aba 2 — GEX
 # ============================================================================
-@st.cache_data(ttl=GEX_REFRESH_S - 5, show_spinner=False)
+@st.cache_data(ttl=GEX_REFRESH_S - 10, show_spinner=False)  # TTL ~290s, alinhado ao refresh de 5 min
 def load_gex(symbols, max_expirations, weight_mode, window_pct, rate):
     return gex_calculate_many(list(symbols), r=rate, max_expirations=max_expirations,
                               weight_mode=weight_mode, window_pct=window_pct)
@@ -1367,7 +1599,7 @@ def _fmt_level(v):
     return f"{v:,.2f}" if np.isfinite(v) else "-"
 
 
-def build_gex_figure(results, ncols=2) -> go.Figure:
+def build_gex_figure(results, ncols=2, metric="gex") -> go.Figure:
     items = [(s, r) for s, r in results.items() if not r["by_strike"].empty]
     nrows = int(np.ceil(len(items) / ncols))
 
@@ -1383,11 +1615,16 @@ def build_gex_figure(results, ncols=2) -> go.Figure:
         bs = r["by_strike"]
         strikes = bs.index.to_numpy(dtype=float)
         width = float(np.median(np.diff(strikes))) * 0.8 if len(strikes) > 1 else 1.0
-        fig.add_trace(go.Bar(x=strikes, y=bs["call"] / 1e6, width=width, marker_color=UP,
-                             name="Calls", hovertemplate="Strike %{x:,.2f}<br>Calls %{y:,.1f} M<extra></extra>"),
+        col_call = "call" if metric == "gex" else "dex_call"
+        col_put = "put" if metric == "gex" else "dex_put"
+        rotulo = "GEX" if metric == "gex" else "DEX"
+        fig.add_trace(go.Bar(x=strikes, y=bs[col_call] / 1e6, width=width, marker_color=UP,
+                             name="Calls",
+                             hovertemplate="Strike %{x:,.2f}<br>Calls " + rotulo + " %{y:,.1f} M<extra></extra>"),
                       row=row, col=col)
-        fig.add_trace(go.Bar(x=strikes, y=bs["put"] / 1e6, width=width, marker_color=DOWN,
-                             name="Puts", hovertemplate="Strike %{x:,.2f}<br>Puts %{y:,.1f} M<extra></extra>"),
+        fig.add_trace(go.Bar(x=strikes, y=bs[col_put] / 1e6, width=width, marker_color=DOWN,
+                             name="Puts",
+                             hovertemplate="Strike %{x:,.2f}<br>Puts " + rotulo + " %{y:,.1f} M<extra></extra>"),
                       row=row, col=col)
         for xv, colr, dash, txt in ((r["spot"], "#ffffff", "dash", "Spot"),
                                     (r["call_wall"], UP, "dashdot", "CW"),
@@ -1398,7 +1635,7 @@ def build_gex_figure(results, ncols=2) -> go.Figure:
                               annotation_text=txt, annotation_position="top",
                               annotation_font_size=10, row=row, col=col)
         fig.update_xaxes(tickfont=dict(size=10), showgrid=False, row=row, col=col)
-        fig.update_yaxes(title_text="GEX (US$ M / 1%)" if col == 1 else None,
+        fig.update_yaxes(title_text=("GEX (US$ M / 1%)" if metric == "gex" else "DEX (US$ M)") if col == 1 else None,
                          tickfont=dict(size=10), gridcolor="rgba(255,255,255,0.06)", row=row, col=col)
     fig.update_layout(height=max(340, 360 * nrows), template="plotly_dark",
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(255,255,255,0.02)",
@@ -1413,7 +1650,7 @@ def render_gex(symbols, max_expirations, weight_label, window_pct, rate):
         st.info("Selecione ao menos um ativo na barra lateral (seção GEX).")
         return
     weight_mode = WEIGHT_VOLUME if weight_label.startswith("Volume") else WEIGHT_OI
-    with st.spinner("Calculando GEX (cadeia de opções)..."):
+    with st.spinner("Calculando GEX/DEX (cadeia de opções)..."):
         results = load_gex(tuple(symbols), int(max_expirations), weight_mode, float(window_pct), float(rate))
 
     rows = []
@@ -1425,35 +1662,49 @@ def render_gex(symbols, max_expirations, weight_label, window_pct, rate):
             "Ativo": sym, "Spot": r["spot"],
             "Vencimentos": exps[0] if len(exps) == 1 else f"{exps[0]} → {exps[-1]}",
             "Contratos": r["n_contracts"], "GEX Total ($M)": r["gex_total"] / 1e6,
+            "DEX Total ($M)": r.get("dex_total", 0.0) / 1e6,
+            "DEX Calls ($M)": r.get("dex_call_total", 0.0) / 1e6,
+            "DEX Puts ($M)": r.get("dex_put_total", 0.0) / 1e6,
             "Regime": gex_regime(r["gex_total"]), "Call Wall": r["call_wall"],
             "Put Wall": r["put_wall"], "Zero Gamma": r["zero_gamma"],
             "Spot vs ZG": ("ACIMA" if r["spot"] > r["zero_gamma"] else "ABAIXO")
             if np.isfinite(r["zero_gamma"]) else "-"})
     errors = [f"{s}: {r['error']}" for s, r in results.items() if r["error"]]
     if not rows:
-        st.warning("Sem dados de GEX no momento. " + (" | ".join(errors) if errors else ""))
+        st.warning("Sem dados de GEX/DEX no momento. " + (" | ".join(errors) if errors else ""))
         return
     table = pd.DataFrame(rows)
     styled = _style_map(table.style, hl_status, ["Spot vs ZG"])
-    styled = _style_map(styled, hl_sign, ["GEX Total ($M)"])
+    styled = _style_map(styled, hl_sign, ["GEX Total ($M)", "DEX Total ($M)"])
     styled = styled.format({"Spot": "{:,.2f}", "Contratos": "{:,}", "GEX Total ($M)": "{:+,.1f}",
+                            "DEX Total ($M)": "{:+,.1f}", "DEX Calls ($M)": "{:+,.1f}",
+                            "DEX Puts ($M)": "{:+,.1f}",
                             "Call Wall": "{:,.1f}", "Put Wall": "{:,.1f}",
                             "Zero Gamma": "{:,.2f}"}, na_rep="-")
     stretch(st.dataframe, styled, hide_index=True, height=min(520, 38 + 35 * len(table)))
-    stretch(st.plotly_chart, build_gex_figure(results), key="chart_gex",
-            config={"displayModeBar": False})
+    metric_label = st.radio("Gráfico por strike", ["GEX", "DEX"], horizontal=True,
+                            key="gex_metric")
+    stretch(st.plotly_chart,
+            build_gex_figure(results, metric="gex" if metric_label == "GEX" else "dex"),
+            key="chart_gex", config={"displayModeBar": False})
     if errors:
         st.caption("Avisos: " + " | ".join(errors))
     frames = [r["by_strike"].reset_index().assign(ticker=sym)
               for sym, r in results.items() if not r["by_strike"].empty]
     if frames:
         st.download_button(
-            "Baixar GEX por strike (CSV)",
+            "Baixar GEX/DEX por strike (CSV)",
             data=pd.concat(frames, ignore_index=True).to_csv(index=False).encode("utf-8"),
-            file_name=f"gex_{datetime.now(TIMEZONE_NY):%Y%m%d_%H%M}.csv", mime="text/csv")
+            file_name=f"gex_dex_{datetime.now(TIMEZONE_NY):%Y%m%d_%H%M}.csv", mime="text/csv")
+    peso = "Volume" if weight_mode == WEIGHT_VOLUME else "Open Interest"
     st.caption(
-        f"GEX = ±Gamma(BSM) × {'Volume' if weight_mode == WEIGHT_VOLUME else 'Open Interest'} × 100 × S² × 0,01 "
-        "(US$ por 1%; calls +, puts −). IV recalculada pelo mid; zero gamma por varredura de spot. "
+        f"GEX = ±Gamma(BSM) × {peso} × 100 × S² × 0,01 (US$ por 1%; calls +, puts −). "
+        f"DEX = Σ delta(BSM) × {peso} × 100 × spot (US$ de exposição direcional; "
+        "delta de call positivo, de put negativo — DEX total positivo = viés comprador líquido). "
+        "IV recalculada pelo mid (bisseção BSM com dividend yield); contratos sem cotação fora; "
+        "zero gamma por varredura de spot; call wall ≥ spot, put wall ≤ spot. "
+        "Atualização a cada 5 minutos. Se o yfinance retornar vencimentos vazios, "
+        "o app usa a API direta do Yahoo (cookie + crumb). "
         "Proxy: não mede posicionamento real dos dealers; dados do Yahoo têm atraso.")
 
 
@@ -1499,14 +1750,14 @@ def main():
                         f"Peso {label(key_t)}", 0.0, 5.0, float(DEFAULT_RSS_WEIGHTS[key_t]),
                         step=0.25, key=f"w_{key_t}")
 
-        with st.expander("🧲 GEX"):
+        with st.expander("🧲 GEX / DEX"):
             gex_symbols = st.multiselect("Ativos", GEX_UNIVERSE, default=GEX_DEFAULT)
             gex_exp = st.slider("Vencimentos (1 = 0DTE / mais próximo)", 1, 6, 1)
             gex_weight = st.radio("Ponderação", ["Volume intradiário", "Open Interest"], index=0)
             gex_window = st.slider("Janela de strikes (± % do spot)", 3, 20, 10)
             gex_rate = st.number_input("Taxa livre de risco (% a.a.)", 0.0, 15.0,
                                        DEFAULT_RATE * 100, step=0.25) / 100.0
-            gex_auto = st.checkbox(f"Auto-atualizar GEX ({GEX_REFRESH_S}s)", value=False)
+            gex_auto = st.checkbox("Auto-atualizar GEX/DEX (5 min)", value=True)
 
         if stretch(st.button, "🔄 Atualizar Agora"):
             st.cache_data.clear()
@@ -1516,7 +1767,7 @@ def main():
                   bool(group_equal))
     gex_args = (gex_symbols, int(gex_exp), gex_weight, gex_window / 100.0, float(gex_rate))
 
-    tab_macro, tab_gex = st.tabs(["📊 Viés Macro 15M", "🧲 GEX"])
+    tab_macro, tab_gex = st.tabs(["📊 Viés Macro 15M", "🧲 GEX / DEX"])
     with tab_macro:
         _fragment(lambda: render_dashboard(*macro_args),
                   MACRO_REFRESH_S if auto_refresh else None)()
