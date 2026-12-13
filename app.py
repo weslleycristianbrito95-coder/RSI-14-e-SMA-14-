@@ -1311,26 +1311,36 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
     if missing:
         st.caption(f"Sem dados suficientes agora: {', '.join(missing)}")
 
-    styled = _style_map(summary_df.style, hl_status,
-                        ["Status 15m", "EMA 8 (30m)", "Status VWAP", "BOP vs 0",
-                         "RSI 5m vs 50", "BOP vs EMA20 (5m)", "RSI vs EMA20 (15m)"])
-    styled = _style_map(styled, hl_sign, ["Var. Dia (%)"])
-    styled = _style_map(styled, hl_event, ["Sinal Último Candle"])
-    styled = _style_map(styled, hl_z, ["Z-Score (20d)", "Z-Score Amp (20d)"])
-    styled = _style_map(styled, hl_live, ["Ao vivo"])
-    styled = styled.format({
-        "Atraso 1m (s)": "{:.0f}", "Var. Dia (%)": "{:+.2f}%", rsi_col: "{:.2f}",
-        ma_col: "{:.2f}", "Spread (RSI - MA)": "{:+.2f}", "BOP(14) 5m": "{:+.3f}",
-        "RSI(14) 5m": "{:.2f}", "Z-Score (20d)": "{:+.2f}", "Z-Score Amp (20d)": "{:+.2f}",
-    }, na_rep="-")
-    stretch(st.dataframe, styled, hide_index=True, height=min(900, 38 + 35 * len(summary_df)))
-    st.caption(
-        "VWAP RTH (1m) ancorada 09:30 ET só para ETFs/ações com volume. VIX, DXY, IEF e SHY com "
-        "leitura invertida (RSI, EMA8, VWAP, BOP/RSI 5m, EMA20 do RSI e RSS via s_i); Z-Score (20d) "
-        "exibido SEM inversão; no card de Z, IEF/SHY entram invertidos e VIX/DXY ficam de fora. "
-        "Z-Score (20d) = retorno de hoje vs Close[D-1] ÷ σ dos 20 retornos diários completos até D-1 "
-        "(σ congelado no pregão, sem subtrair média). Z Amp = z do retorno log da amplitude vs 20 pregões anteriores. "
-        "BOP(14) = SMA(14) de (Close−Open)/(High−Low) em 5m.")
+    with st.expander("Tabela detalhada por ativo", expanded=False):
+        compacto = st.toggle("Visão compacta (só ao vivo, colunas essenciais)", value=True, key="tabela_compacta")
+        if compacto:
+            cols = ["Ativo", "Ao vivo", "Preço", "Var. Dia (%)", rsi_col, "Status 15m",
+                    "EMA 8 (30m)", "Status VWAP", "BOP vs 0", "RSI 5m vs 50",
+                    "BOP vs EMA20 (5m)", "RSI vs EMA20 (15m)", "Z-Score (20d)"]
+            summary_df = summary_df[summary_df["Ao vivo"] == "SIM"][[c for c in cols if c in summary_df.columns]]
+            if summary_df.empty:
+                st.info("Nenhum ativo ao vivo no momento. Desligue a visão compacta para ver todos.")
+        def _cols(*nomes):
+            return [c for c in nomes if c in summary_df.columns]
+        styled = _style_map(summary_df.style, hl_status,
+                            _cols("Status 15m", "EMA 8 (30m)", "Status VWAP", "BOP vs 0",
+                                  "RSI 5m vs 50", "BOP vs EMA20 (5m)", "RSI vs EMA20 (15m)"))
+        styled = _style_map(styled, hl_sign, _cols("Var. Dia (%)"))
+        styled = _style_map(styled, hl_event, _cols("Sinal Último Candle"))
+        styled = _style_map(styled, hl_z, _cols("Z-Score (20d)", "Z-Score Amp (20d)"))
+        styled = _style_map(styled, hl_live, _cols("Ao vivo"))
+        fmt = {"Atraso 1m (s)": "{:.0f}", "Var. Dia (%)": "{:+.2f}%", rsi_col: "{:.2f}",
+               ma_col: "{:.2f}", "Spread (RSI - MA)": "{:+.2f}", "BOP(14) 5m": "{:+.3f}",
+               "RSI(14) 5m": "{:.2f}", "Z-Score (20d)": "{:+.2f}", "Z-Score Amp (20d)": "{:+.2f}"}
+        styled = styled.format({k: v for k, v in fmt.items() if k in summary_df.columns}, na_rep="-")
+        stretch(st.dataframe, styled, hide_index=True, height=min(900, 38 + 35 * len(summary_df)))
+        st.caption(
+            "VWAP RTH (1m) ancorada 09:30 ET só para ETFs/ações com volume. VIX, DXY, IEF e SHY com "
+            "leitura invertida (RSI, EMA8, VWAP, BOP/RSI 5m, EMA20 do RSI e RSS via s_i); Z-Score (20d) "
+            "exibido SEM inversão; no card de Z, IEF/SHY entram invertidos e VIX/DXY ficam de fora. "
+            "Z-Score (20d) = retorno de hoje vs Close[D-1] ÷ σ dos 20 retornos diários completos até D-1 "
+            "(σ congelado no pregão, sem subtrair média). Z Amp = z do retorno log da amplitude vs 20 pregões anteriores. "
+            "BOP(14) = SMA(14) de (Close−Open)/(High−Low) em 5m.")
 
     st.subheader(f"RSI({rsi_len}) vs. Média ({ma_len}) — 15 Minutos")
     tabs = st.tabs(list(TICKER_GROUPS))
