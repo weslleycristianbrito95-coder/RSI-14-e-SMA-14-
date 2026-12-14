@@ -1418,8 +1418,10 @@ def _iv_inputs():
             iv_hist = yf.Ticker(iv_ticker).history(period="5d", interval="1d")["Close"].dropna()
             closes = yf.Ticker(ativo).history(period="60d", interval="1d")["Close"].dropna()
             # Sigma histórico congelado: só os 29 retornos diários COMPLETOS
-            # até D-1, igual ao z-score do app. O retorno parcial de hoje
-            # NÃO entra, senão a régua muda durante o pregão.
+            # até D-1, mesma régua da planilha DESVIO-SAZIONAL QQQ (o
+            # z-score do app continua em 20 retornos; não confundir).
+            # O retorno parcial de hoje NÃO entra, senão a régua muda
+            # durante o pregão.
             idx = closes.index
             if idx.tz is not None:
                 idx = idx.tz_convert(TIMEZONE_NY).tz_localize(None)
@@ -1484,7 +1486,8 @@ def render_iv_panel():
                 unsafe_allow_html=True)
     st.caption("IV de 1 dia via VIX1D (QQQ e NQ), fonte gratuita do Yahoo; no backtest foi o melhor "
                "previsor do tamanho do dia seguinte. σ histórico = 29 retornos "
-               "diários completos até D-1 (congelado no pregão, igual ao z-score). "
+               "diários completos até D-1, congelado no pregão, mesma régua da "
+               "planilha DESVIO-SAZIONAL QQQ (o z-score do app segue em 20 retornos). "
                "Probabilidades de um lado pela normal com a régua implícita: toque no dia "
                "= 2 × fechar além desse lado. Chance nula não existe em mercado real "
                "(caudas gordas); <1% e <0,1% são as referências práticas. "
