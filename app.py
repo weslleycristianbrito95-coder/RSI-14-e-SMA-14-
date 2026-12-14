@@ -1412,11 +1412,21 @@ def build_group_figure(tickers, data_map, candles, ncols) -> go.Figure:
 def _iv_inputs():
     """IV30 (VXN p/ QQQ e NQ) e sigma histórico 20d dos retornos."""
     out = {}
+    today_ny = pd.Timestamp.now(tz=TIMEZONE_NY).tz_localize(None).normalize()
     for ativo, iv_ticker in (("QQQ", "^VXN"), ("NQ=F", "^VXN")):
         try:
             iv_hist = yf.Ticker(iv_ticker).history(period="5d", interval="1d")["Close"].dropna()
             closes = yf.Ticker(ativo).history(period="60d", interval="1d")["Close"].dropna()
-            rets = closes.pct_change().dropna()
+            # Sigma histórico congelado: só os 20 retornos diários COMPLETOS
+            # até D-1, igual ao z-score do app. O retorno parcial de hoje
+            # NÃO entra, senão a régua muda durante o pregão.
+            idx = closes.index
+            if idx.tz is not None:
+                idx = idx.tz_convert(TIMEZONE_NY).tz_localize(None)
+            closes_prev = closes[idx.normalize() < today_ny]
+            rets = closes_prev.pct_change().dropna()
+            if len(rets) < 20:
+                raise ValueError("histórico insuficiente até D-1")
             out[ativo] = {"iv": float(iv_hist.iloc[-1]) / 100.0,
                           "spot": float(closes.iloc[-1]),
                           "sigma_hist": float(rets.iloc[-20:].std(ddof=1))}
@@ -1441,34 +1451,41 @@ def render_iv_panel():
             razao = sigma_impl / d["sigma_hist"]
             linhas = []
             for z in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
-                # z histórico convertido para a régua implícita
+                # Probabilidades DE UM LADO (+zσ ou -zσ), que é como o nível
+                # é usado no gráfico. z histórico convertido p/ régua implícita.
                 z_impl = z / razao
-                prob_alem = 2 * (1 - float(_ndtr(z_impl))) * 100
-                # Toque intradiário (reflexão): P(máxima passar do nível) é
-                # bem maior que P(fechar além); tocar e voltar ao centro é o normal.
-                prob_toque = 2 * (1 - float(_ndtr(z_impl))) * 100
-                linhas.append(f"{z:.1f}σ → toque no dia {min(prob_toque,100):.0f}% · fechar além {prob_alem:.1f}%")
-            # "chance nula": P(além) < 1% => 2,58σ implícito; < 0,1% => 3,29σ
-            z_nulo_1 = 2.58 * razao
-            z_nulo_01 = 3.29 * razao
+                # Fechar além desse lado: cauda de um lado só.
+                prob_alem = (1 - float(_ndtr(z_impl))) * 100
+                # Toque intradiário nesse lado (princípio da reflexão):
+                # P(tocar o nível) = 2 x P(fechar além dele). Tocar e voltar
+                # ao centro é o comportamento normal, não exceção.
+                prob_toque = min(2 * prob_alem, 100.0)
+                linhas.append(f"{z:.1f}σ → toque no dia {prob_toque:.0f}% · fechar além {prob_alem:.1f}%")
+            # "chance nula" de um lado: P(fechar além) < 1% => 2,33σ implícito;
+            # < 0,1% => 3,09σ implícito.
+            z_nulo_1 = 2.33 * razao
+            z_nulo_01 = 3.09 * razao
             leitura = ("1σ é nível fraco; alvo realista 1,5–2σ" if razao >= 1.2 else
                        "1σ é defesa forte" if razao <= 0.8 else "1σ faixa normal, 2σ extremo")
             st.markdown(
                 f'<div class="vm-card"><div class="vm-card-title">{"NQ" if ativo == "NQ=F" else ativo} · IV {d["iv"]*100:.1f}%</div>'
                 f'<div class="vm-card-sub">σ implícito/dia {sigma_impl*100:.2f}% · '
                 f'σ histórico 20d {d["sigma_hist"]*100:.2f}% · razão {razao:.2f} · {leitura}</div>'
+                + "Probabilidades de <b>um lado</b> (+σ ou −σ):<br>"
                 + "<br>".join(linhas)
-                + f'<br><b>Chance praticamente nula (&lt;1%): além de {z_nulo_1:.2f}σ histórico</b>'
-                + f'<br>Chance ~zero (&lt;0,1%): além de {z_nulo_01:.2f}σ histórico'
+                + f'<br><b>Chance praticamente nula de fechar além (&lt;1% de um lado): {z_nulo_1:.2f}σ histórico</b>'
+                + f'<br>Chance ~zero (&lt;0,1% de um lado): {z_nulo_01:.2f}σ histórico'
                 + f'<br>Alcance típico de um lado (máxima/mínima): {0.8*sigma_impl*100:.2f}% '
                 + f'({0.8*razao:.2f}σ histórico) · limite de alcance 90%: {1.64*sigma_impl*100:.2f}% '
                 + f'({1.64*razao:.2f}σ histórico)'
                 + f'<br>Amplitude típica prevista: {1.6*sigma_impl*100:.2f}% do spot</div>',
                 unsafe_allow_html=True)
-    st.caption("IV30 via VXN (QQQ e NQ), fonte gratuita do Yahoo. Probabilidades pela "
-               "distribuição normal com a régua implícita: P(fechar além do desvio). "
-               "Chance nula não existe em mercado real (caudas gordas); <1% e <0,1% são as "
-               "referências práticas. Não é sinal de reversão: é probabilidade de passar do nível.")
+    st.caption("IV30 via VXN (QQQ e NQ), fonte gratuita do Yahoo. σ histórico = 20 retornos "
+               "diários completos até D-1 (congelado no pregão, igual ao z-score). "
+               "Probabilidades de um lado pela normal com a régua implícita: toque no dia "
+               "= 2 × fechar além desse lado. Chance nula não existe em mercado real "
+               "(caudas gordas); <1% e <0,1% são as referências práticas. "
+               "Não é sinal de reversão: é probabilidade de passar do nível.")
 
 
 # ============================================================================
