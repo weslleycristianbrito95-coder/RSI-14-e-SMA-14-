@@ -14,7 +14,7 @@ Abas:
 Placar 0-100 = média de 8 breadths, só com ativos "ao vivo" (última barra de 1m
 dentro do atraso máximo configurável; padrão 3 min). RSS usa só os Z-Scores.
 
-Z-Score (20d): sigma = desvio (ddof=1) dos 20 retornos diários COMPLETOS até D-1
+Z-Score (29 retornos): sigma = desvio (ddof=1) dos 20 retornos diários COMPLETOS até D-1
 (congelado durante o pregão); z = (preço atual / Close[D-1] - 1) / sigma.
 Sem subtrair média no numerador (leitura de "quantos sigmas andou hoje").
 
@@ -127,7 +127,7 @@ GEX_UNIVERSE = ["QQQ", "SPY", "^NDX", "^SPX", "IWM", "DIA", "NVDA", "TSLA", "AAP
 GEX_DEFAULT = ["QQQ", "SPY", "^NDX", "^SPX"]
 
 RSI_PERIOD, RSI_MA_PERIOD, EMA_30M_PERIOD = 14, 20, 8
-BOP_PERIOD, RSI_5M_PERIOD, EMA_IND_PERIOD, Z_WINDOW = 14, 14, 20, 20
+BOP_PERIOD, RSI_5M_PERIOD, EMA_IND_PERIOD, Z_WINDOW = 14, 14, 20, 29
 RTH_OPEN_ET, RTH_CLOSE_ET = time(9, 30), time(16, 0)
 MACRO_REFRESH_S, GEX_REFRESH_S = 30, 300  # GEX/DEX: atualização a cada 5 minutos
 SMA_FAST, SMA_MID, SMA_SLOW = 34, 89, 179
@@ -863,14 +863,14 @@ def zscore_today(price_now: float, closes_prev: pd.Series, window: int = Z_WINDO
     closes = closes_prev.astype(float).dropna()
     if len(closes) < window + 1 or not np.isfinite(price_now) or price_now <= 0:
         return np.nan
-    rets = closes.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+    rets = np.log(closes / closes.shift(1)).replace([np.inf, -np.inf], np.nan).dropna()
     if len(rets) < window:
         return np.nan
     sigma = float(rets.iloc[-window:].std(ddof=1))
     close_d1 = float(closes.iloc[-1])
     if not np.isfinite(sigma) or sigma <= 0 or close_d1 <= 0:
         return np.nan
-    return float((price_now / close_d1 - 1.0) / sigma)
+    return float(np.log(price_now / close_d1) / sigma)
 
 
 def log_range_return(high, low) -> pd.Series:
@@ -1080,7 +1080,7 @@ def fetch_and_process_data(tickers, rsi_len, ma_len, include_extended, closed_on
                 closes_prev = df_d.loc[prev_mask, "Close"].astype(float)
                 df_z = df_d[prev_mask] if closed_only else df_d
                 if {"High", "Low"}.issubset(df_z.columns):
-                    z_amp = zscore_last(log_range_return(df_z["High"], df_z["Low"]), Z_WINDOW)
+                    z_amp = zscore_last(log_range_return(df_z["High"], df_z["Low"]), 20)
 
             above_ema8_30m, ema8_30m_level = np.nan, np.nan
             df_30m = _extract_ticker_df(raw["30m"], ticker, len(tickers))
@@ -1130,7 +1130,7 @@ def fetch_and_process_data(tickers, rsi_len, ma_len, include_extended, closed_on
             if len(df) < 2:
                 continue
 
-            # Z clássico: sigma congelado (20 retornos completos até D-1)
+            # Z igual à planilha DESVIO-SAZIONAL QQQ: 29 retornos log completos até D-1, sem média
             z_raw = zscore_today(float(df["Close"].iloc[-1]), closes_prev, Z_WINDOW)
 
             df["Spread"] = df["RSI"] - df["RSI_MA"]
@@ -1419,7 +1419,7 @@ def _iv_inputs():
             closes = yf.Ticker(ativo).history(period="60d", interval="1d")["Close"].dropna()
             # Sigma histórico congelado: só os 29 retornos diários COMPLETOS
             # até D-1, mesma régua da planilha DESVIO-SAZIONAL QQQ (o
-            # z-score do app continua em 20 retornos; não confundir).
+            # z-score do app usa a mesma régua de 29 retornos, sem média).
             # O retorno parcial de hoje NÃO entra, senão a régua muda
             # durante o pregão.
             idx = closes.index
@@ -1440,7 +1440,11 @@ def _iv_inputs():
 def render_iv_panel():
     """De acordo com a IV do dia: chance de fechar além de cada desvio
     histórico e o desvio onde a chance fica praticamente nula (<1% e <0,1%)."""
-    st.subheader("Volatilidade implícita × desvios do z-score (QQQ / NQ)")
+    with st.expander("Volatilidade implícita × desvios do z-score (QQQ / NQ)", expanded=True):
+        _render_iv_cards()
+
+
+def _render_iv_cards():
     dados = _iv_inputs()
     cols = st.columns(2)
     for col, ativo in zip(cols, ("QQQ", "NQ=F")):
@@ -1467,6 +1471,12 @@ def render_iv_panel():
             # < 0,1% => 3,09σ implícito.
             z_nulo_1 = 2.33 * razao
             z_nulo_01 = 3.09 * razao
+            # Dia que o VIX1D está precificando: durante o pregão é hoje;
+            # fora dele, o próximo dia útil.
+            agora_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
+            dia_precificado = agora_ny.normalize()
+            if agora_ny.time() >= RTH_CLOSE_ET or agora_ny.weekday() >= 5:
+                dia_precificado += pd.tseries.offsets.BDay(1)
             leitura = ("1σ é nível fraco; alvo realista 1,5–2σ" if razao >= 1.2 else
                        "1σ é defesa forte" if razao <= 0.8 else "1σ faixa normal, 2σ extremo")
             st.markdown(
@@ -1477,8 +1487,9 @@ def render_iv_panel():
                 + "<br>".join(linhas)
                 + f'<br><b>Chance praticamente nula de fechar além (&lt;1% de um lado): {z_nulo_1:.2f}σ histórico</b>'
                 + f'<br>Chance ~zero (&lt;0,1% de um lado): {z_nulo_01:.2f}σ histórico'
-                + f'<br><b>Limite de alcance precificado p/ hoje: ±{razao:.2f}σ histórico</b> '
-                + f'({sigma_impl*100:.2f}% do spot)'
+                + f'<br><b>VIX1D precificando {dia_precificado.strftime("%d/%m/%Y")}: '
+                + f'sigma de {sigma_impl*100:.2f}% = ±{d["spot"]*sigma_impl:,.1f} pontos</b>'
+                + f'<br><b>Limite de alcance precificado: ±{razao:.2f}σ histórico</b>'
                 + f'<br>Alcance típico de um lado (máxima/mínima): {0.8*sigma_impl*100:.2f}% '
                 + f'({0.8*razao:.2f}σ histórico) · limite de alcance 90%: {1.64*sigma_impl*100:.2f}% '
                 + f'({1.64*razao:.2f}σ histórico)'
@@ -1487,7 +1498,7 @@ def render_iv_panel():
     st.caption("IV de 1 dia via VIX1D (QQQ e NQ), fonte gratuita do Yahoo; no backtest foi o melhor "
                "previsor do tamanho do dia seguinte. σ histórico = 29 retornos "
                "diários completos até D-1, congelado no pregão, mesma régua da "
-               "planilha DESVIO-SAZIONAL QQQ (o z-score do app segue em 20 retornos). "
+               "planilha DESVIO-SAZIONAL QQQ (o z-score do app usa a mesma régua de 29 retornos, sem média). "
                "Probabilidades de um lado pela normal com a régua implícita: toque no dia "
                "= 2 × fechar além desse lado. Chance nula não existe em mercado real "
                "(caudas gordas); <1% e <0,1% são as referências práticas. "
@@ -1591,7 +1602,7 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
             "BOP(14) 5m": float(bop5) if pd.notna(bop5) else np.nan, "BOP vs 0": st_bop0,
             "RSI(14) 5m": float(rsi5) if pd.notna(rsi5) else np.nan, "RSI 5m vs 50": st_rsi50,
             "BOP vs EMA20 (5m)": st_bop_ema, "RSI vs EMA20 (15m)": st_rsi_ema,
-            "Z-Score (20d)": z_val, "Z-Score Amp (20d)": z_amp,
+            "Z-Score (29 retornos)": z_val, "Z-Score Amp (20d)": z_amp,
             "Status 15m": "ACIMA DA MÉDIA" if is_above else "ABAIXO DA MÉDIA",
             "Sinal Último Candle": evento})
 
@@ -1638,7 +1649,7 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
         if compacto:
             cols = ["Ativo", "Ao vivo", "Preço", "Var. Dia (%)", rsi_col, "Status 15m",
                     "EMA 8 (30m)", "Status VWAP", "BOP vs 0", "RSI 5m vs 50",
-                    "BOP vs EMA20 (5m)", "RSI vs EMA20 (15m)", "Z-Score (20d)"]
+                    "BOP vs EMA20 (5m)", "RSI vs EMA20 (15m)", "Z-Score (29 retornos)"]
             summary_df = summary_df[summary_df["Ao vivo"] == "SIM"][[c for c in cols if c in summary_df.columns]]
             if summary_df.empty:
                 st.info("Nenhum ativo ao vivo no momento. Desligue a visão compacta para ver todos.")
@@ -1649,18 +1660,18 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
                                   "RSI 5m vs 50", "BOP vs EMA20 (5m)", "RSI vs EMA20 (15m)"))
         styled = _style_map(styled, hl_sign, _cols("Var. Dia (%)"))
         styled = _style_map(styled, hl_event, _cols("Sinal Último Candle"))
-        styled = _style_map(styled, hl_z, _cols("Z-Score (20d)", "Z-Score Amp (20d)"))
+        styled = _style_map(styled, hl_z, _cols("Z-Score (29 retornos)", "Z-Score Amp (20d)"))
         styled = _style_map(styled, hl_live, _cols("Ao vivo"))
         fmt = {"Atraso 1m (s)": "{:.0f}", "Var. Dia (%)": "{:+.2f}%", rsi_col: "{:.2f}",
                ma_col: "{:.2f}", "Spread (RSI - MA)": "{:+.2f}", "BOP(14) 5m": "{:+.3f}",
-               "RSI(14) 5m": "{:.2f}", "Z-Score (20d)": "{:+.2f}", "Z-Score Amp (20d)": "{:+.2f}"}
+               "RSI(14) 5m": "{:.2f}", "Z-Score (29 retornos)": "{:+.2f}", "Z-Score Amp (20d)": "{:+.2f}"}
         styled = styled.format({k: v for k, v in fmt.items() if k in summary_df.columns}, na_rep="-")
         stretch(st.dataframe, styled, hide_index=True, height=min(900, 38 + 35 * len(summary_df)))
         st.caption(
             "VWAP RTH (1m) ancorada 09:30 ET só para ETFs/ações com volume. VIX, DXY, IEF e SHY com "
-            "leitura invertida (RSI, EMA8, VWAP, BOP/RSI 5m, EMA20 do RSI e RSS via s_i); Z-Score (20d) "
+            "leitura invertida (RSI, EMA8, VWAP, BOP/RSI 5m, EMA20 do RSI e RSS via s_i); Z-Score (29 retornos) "
             "exibido SEM inversão; no card de Z, IEF/SHY entram invertidos e VIX/DXY ficam de fora. "
-            "Z-Score (20d) = retorno de hoje vs Close[D-1] ÷ σ dos 20 retornos diários completos até D-1 "
+            "Z-Score (29 retornos) = retorno log de hoje vs Close[D-1] ÷ σ dos 29 retornos log completos até D-1, sem média, igual à planilha DESVIO-SAZIONAL QQQ "
             "(σ congelado no pregão, sem subtrair média). Z Amp = z do retorno log da amplitude vs 20 pregões anteriores. "
             "BOP(14) = SMA(14) de (Close−Open)/(High−Low) em 5m.")
 
