@@ -1406,6 +1406,66 @@ def build_group_figure(tickers, data_map, candles, ncols) -> go.Figure:
 
 
 # ============================================================================
+# Painel IV x desvio (z-score): probabilidade por desvio e "chance nula"
+# ============================================================================
+@st.cache_data(ttl=300, show_spinner=False)
+def _iv_inputs():
+    """IV30 (VXN p/ QQQ, VIX p/ SPY) e sigma histórico 20d dos retornos."""
+    out = {}
+    for ativo, iv_ticker in (("QQQ", "^VXN"), ("SPY", "^VIX")):
+        try:
+            iv_hist = yf.Ticker(iv_ticker).history(period="5d", interval="1d")["Close"].dropna()
+            closes = yf.Ticker(ativo).history(period="60d", interval="1d")["Close"].dropna()
+            rets = closes.pct_change().dropna()
+            out[ativo] = {"iv": float(iv_hist.iloc[-1]) / 100.0,
+                          "spot": float(closes.iloc[-1]),
+                          "sigma_hist": float(rets.iloc[-20:].std(ddof=1))}
+        except Exception:
+            out[ativo] = None
+    return out
+
+
+def render_iv_panel():
+    """De acordo com a IV do dia: chance de fechar além de cada desvio
+    histórico e o desvio onde a chance fica praticamente nula (<1% e <0,1%)."""
+    st.subheader("Volatilidade implícita × desvios do z-score (QQQ / SPY)")
+    dados = _iv_inputs()
+    cols = st.columns(2)
+    for col, ativo in zip(cols, ("QQQ", "SPY")):
+        d = dados.get(ativo)
+        with col:
+            if not d or not np.isfinite(d["sigma_hist"]) or d["sigma_hist"] <= 0:
+                st.info(f"{ativo}: IV indisponível agora.")
+                continue
+            sigma_impl = d["iv"] / math.sqrt(252)
+            razao = sigma_impl / d["sigma_hist"]
+            linhas = []
+            for z in (1.0, 1.5, 2.0, 2.5, 3.0):
+                # z histórico convertido para a régua implícita
+                z_impl = z / razao
+                prob_alem = 2 * (1 - float(_ndtr(z_impl))) * 100
+                linhas.append(f"{z:.1f}σ → {prob_alem:.1f}% de fechar além")
+            # "chance nula": P(além) < 1% => 2,58σ implícito; < 0,1% => 3,29σ
+            z_nulo_1 = 2.58 * razao
+            z_nulo_01 = 3.29 * razao
+            leitura = ("1σ é nível fraco; alvo realista 1,5–2σ" if razao >= 1.2 else
+                       "1σ é defesa forte" if razao <= 0.8 else "1σ faixa normal, 2σ extremo")
+            st.markdown(
+                f'<div class="vm-card"><div class="vm-card-title">{ativo} · IV {d["iv"]*100:.1f}%</div>'
+                f'<div class="vm-card-sub">σ implícito/dia {sigma_impl*100:.2f}% · '
+                f'σ histórico 20d {d["sigma_hist"]*100:.2f}% · razão {razao:.2f} · {leitura}</div>'
+                + "<br>".join(linhas)
+                + f'<br><b>Chance praticamente nula (&lt;1%): além de {z_nulo_1:.2f}σ histórico</b>'
+                + f'<br>Chance ~zero (&lt;0,1%): além de {z_nulo_01:.2f}σ histórico'
+                + f'<br>Amplitude típica prevista: {1.6*sigma_impl*100:.2f}% do spot</div>',
+                unsafe_allow_html=True)
+    st.caption("IV30 via VXN (QQQ) e VIX (SPY), fontes gratuitas do Yahoo. Probabilidades pela "
+               "distribuição normal com a régua implícita: P(fechar além do desvio). "
+               "Chance nula não existe em mercado real (caudas gordas); <1% e <0,1% são as "
+               "referências práticas. Não é sinal de reversão: é probabilidade de passar do nível.")
+
+
+# ============================================================================
 # Aba 1 — Dashboard
 # ============================================================================
 def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_chart, ncols,
@@ -1515,6 +1575,7 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
     rss_val, rss_regime, rss_color, rss_detail_df = calculate_risk_sentiment_score(rss_inputs)
     rss_eq_val, rss_eq_regime, rss_eq_color = calculate_unweighted_rss(rss_detail_df)
 
+    render_iv_panel()
     render_summary_panel(counts, score, rss_val, rss_regime, rss_color,
                          rss_eq_val, rss_eq_regime, rss_eq_color,
                          live_total, total, median_age)
