@@ -1445,9 +1445,12 @@ def _iv_inputs():
                 # VIX1D dele precificando o próximo pregão.
                 # Sessão é o último dia útil até hoje, mesmo se a barra
                 # diária do Yahoo ainda não virou para ela.
-                sessao = today_ny
-                while sessao.weekday() >= 5:
-                    sessao -= pd.Timedelta(days=1)
+                if ativo.endswith("=F"):
+                    sessao = bar_date  # MNQ estava certo: não mexer
+                else:
+                    sessao = today_ny
+                    while sessao.weekday() >= 5:
+                        sessao -= pd.Timedelta(days=1)
                 iv_hoje = float(iv_hist.iloc[-2]) / 100.0
                 iv_amanha = float(iv_hist.iloc[-1]) / 100.0
                 data_amanha = sessao + pd.tseries.offsets.BDay(1)
@@ -1483,7 +1486,9 @@ def _iv_inputs():
                 sigma_painel = sigma_hist
             tem_barra = bar_date == sessao
             barra = ohlc.iloc[-1] if tem_barra else None
-            realizado = _realizado_5m(ativo, sessao)
+            # MNQ: realizado da barra diária, como estava. Só o QQQ usa o
+            # intradiário de 5m, porque a barra diária dele atrasa a virada.
+            realizado = None if ativo.endswith("=F") else _realizado_5m(ativo, sessao)
             if realizado is None and tem_barra:
                 realizado = (float(barra["High"]), float(barra["Low"]),
                              float(barra["Close"]))
