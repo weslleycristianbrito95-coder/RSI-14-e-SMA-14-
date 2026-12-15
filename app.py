@@ -1508,8 +1508,10 @@ def _fechamento_5m(ativo, sessao, closes, pos_pregao, iv_amanha, closes_antes) -
         if idx.tz is not None:
             idx = idx.tz_convert(TIMEZONE_NY).tz_localize(None)
         intr = intr.assign(_t=idx)
+        # QQQ fecha 16:00 ET; futuro (MNQ) fecha 17:00 ET.
+        corte = time(17, 0) if ativo.endswith("=F") else RTH_CLOSE_ET
         do_dia = intr[(intr["_t"].dt.normalize() == sessao)
-                      & (intr["_t"].dt.time < RTH_CLOSE_ET)]
+                      & (intr["_t"].dt.time < corte)]
         if not do_dia.empty:
             return float(do_dia["Close"].iloc[-1])
     except Exception:
