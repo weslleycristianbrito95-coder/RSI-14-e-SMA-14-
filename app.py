@@ -1974,29 +1974,14 @@ def main():
                         f"Peso {label(key_t)}", 0.0, 5.0, float(DEFAULT_RSS_WEIGHTS[key_t]),
                         step=0.25, key=f"w_{key_t}")
 
-        with st.expander("🧲 GEX / DEX"):
-            gex_symbols = st.multiselect("Ativos", GEX_UNIVERSE, default=GEX_DEFAULT)
-            gex_exp = st.slider("Vencimentos (1 = 0DTE / mais próximo)", 1, 6, 1)
-            gex_weight = st.radio("Ponderação", ["Volume intradiário", "Open Interest"], index=0)
-            gex_window = st.slider("Janela de strikes (± % do spot)", 3, 20, 10)
-            gex_rate = st.number_input("Taxa livre de risco (% a.a.)", 0.0, 15.0,
-                                       DEFAULT_RATE * 100, step=0.25) / 100.0
-            gex_auto = st.checkbox("Auto-atualizar GEX/DEX (5 min)", value=True)
-
         if stretch(st.button, "🔄 Atualizar Agora"):
             st.cache_data.clear()
 
     macro_args = (int(rsi_len), int(ma_len), include_extended, closed_only, candles_chart,
                   ncols, rss_weights, float(max_delay), float(ma_tol), bool(ma_sound),
                   bool(group_equal))
-    gex_args = (gex_symbols, int(gex_exp), gex_weight, gex_window / 100.0, float(gex_rate))
-
-    tab_macro, tab_gex = st.tabs(["📊 Viés Macro 15M", "🧲 GEX / DEX"])
-    with tab_macro:
-        _fragment(lambda: render_dashboard(*macro_args),
-                  MACRO_REFRESH_S if auto_refresh else None)()
-    with tab_gex:
-        _fragment(lambda: render_gex(*gex_args), GEX_REFRESH_S if gex_auto else None)()
+    _fragment(lambda: render_dashboard(*macro_args),
+              MACRO_REFRESH_S if auto_refresh else None)()
 
 
 if __name__ == "__main__":
