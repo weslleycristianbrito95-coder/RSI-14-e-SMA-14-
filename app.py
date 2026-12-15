@@ -1492,6 +1492,43 @@ def _iv_inputs():
     return out
 
 
+def _iv_barra(d) -> str:
+    """Régua visual -2σ..+2σ: faixa precificada (verde), realizado do dia
+    (máx/mín) e preço atual, para ver de relance se respeitou o limite."""
+    sh = d["sigma_hist"]
+    impl_hoje = d["iv_hoje"] / math.sqrt(252)
+    limite = impl_hoje / sh
+    def pos(z):
+        return max(0.0, min(100.0, (z + 2) / 4 * 100))
+    html = ('<div style="position:relative;height:34px;margin:10px 0 2px;'
+            'background:rgba(255,255,255,.06);border-radius:8px">')
+    # faixa precificada
+    html += (f'<div style="position:absolute;left:{pos(-limite):.1f}%;'
+             f'width:{pos(limite)-pos(-limite):.1f}%;top:0;height:100%;'
+             f'background:rgba(16,185,129,.35);border-radius:8px"></div>')
+    # marcas -2 -1 0 +1 +2
+    for z in (-2,-1,0,1,2):
+        html += (f'<div style="position:absolute;left:{pos(z):.1f}%;top:0;height:100%;'
+                 f'width:1px;background:rgba(255,255,255,.35)"></div>'
+                 f'<div style="position:absolute;left:{pos(z):.1f}%;bottom:-16px;'
+                 f'transform:translateX(-50%);font-size:.65rem;color:#9fb3c8">'
+                 f'{"0" if z==0 else f"{z:+d}σ"}</div>')
+    if np.isfinite(d["high"]) and d["base"] > 0:
+        z_max = math.log(d["high"]/d["base"])/sh
+        z_min = math.log(d["low"]/d["base"])/sh
+        z_at = math.log(d["spot"]/d["base"])/sh
+        html += (f'<div style="position:absolute;left:{pos(z_min):.1f}%;'
+                 f'width:{max(pos(z_max)-pos(z_min),1):.1f}%;top:13px;height:8px;'
+                 f'background:#f59e0b;border-radius:4px"></div>')
+        html += (f'<div style="position:absolute;left:{pos(z_at):.1f}%;top:4px;'
+                 f'width:4px;height:26px;background:#fff;border-radius:2px;'
+                 f'transform:translateX(-50%)"></div>')
+    html += '</div><div style="height:16px"></div>'
+    html += ('<div style="font-size:.68rem;color:#9fb3c8">verde = faixa precificada '
+             f'(±{limite:.2f}σ) · laranja = máxima/mínima do dia · branco = preço atual</div>')
+    return html
+
+
 def _iv_hoje_amanha(d, sigma_impl, razao) -> str:
     """Precificação da sessão (VIX1D da véspera) vs realizado, e a do
     próximo pregão. sigma_impl/razao são os do último VIX1D (painel)."""
