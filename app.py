@@ -14,8 +14,9 @@ Abas:
 Placar 0-100 = média de 8 breadths, só com ativos "ao vivo" (última barra de 1m
 dentro do atraso máximo configurável; padrão 3 min). RSS usa só os Z-Scores.
 
-Z-Score (29 retornos): sigma = desvio (ddof=1) dos 20 retornos diários COMPLETOS até D-1
-(congelado durante o pregão); z = (preço atual / Close[D-1] - 1) / sigma.
+Z-Score (29 retornos): sigma = desvio (ddof=1) dos 29 retornos log diários
+COMPLETOS até D-1 (congelado durante o pregão), igual à planilha
+DESVIO-SAZIONAL QQQ; z = log(preço atual / Close[D-1]) / sigma.
 Sem subtrair média no numerador (leitura de "quantos sigmas andou hoje").
 
 Executar: streamlit run app.py
@@ -1410,32 +1411,117 @@ def build_group_figure(tickers, data_map, candles, ncols) -> go.Figure:
 # ============================================================================
 @st.cache_data(ttl=300, show_spinner=False)
 def _iv_inputs():
-    """IV de 1 dia (VIX1D p/ QQQ e NQ) e sigma histórico de 29 retornos."""
+    """IV de 1 dia (VIX1D p/ QQQ e NQ) e sigma histórico de 29 retornos.
+
+    Quem precifica quem (VIX1D de 1 dia): o fechamento da véspera precifica
+    o pregão de hoje; o VIX1D de hoje (intradiário ou fechamento) precifica
+    o próximo pregão. Antes da abertura ainda não existe VIX1D de hoje, logo
+    o último fechamento é a precificação de HOJE e a de amanhã ainda não
+    existe -- trocar isso inverte os dias justamente na leitura pré-abertura.
+    """
     out = {}
-    today_ny = pd.Timestamp.now(tz=TIMEZONE_NY).tz_localize(None).normalize()
+    agora_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
+    today_ny = agora_ny.tz_localize(None).normalize()
+    pos_pregao = agora_ny.weekday() >= 5 or agora_ny.time() >= RTH_CLOSE_ET
     for ativo, iv_ticker in (("QQQ", "^VIX1D"), ("NQ=F", "^VIX1D")):
         try:
             iv_hist = yf.Ticker(iv_ticker).history(period="5d", interval="1d")["Close"].dropna()
-            closes = yf.Ticker(ativo).history(period="60d", interval="1d")["Close"].dropna()
-            # Sigma histórico congelado: só os 29 retornos diários COMPLETOS
-            # até D-1, mesma régua da planilha DESVIO-SAZIONAL QQQ (o
-            # z-score do app usa a mesma régua de 29 retornos, sem média).
-            # O retorno parcial de hoje NÃO entra, senão a régua muda
-            # durante o pregão.
-            idx = closes.index
-            if idx.tz is not None:
-                idx = idx.tz_convert(TIMEZONE_NY).tz_localize(None)
-            closes_prev = closes[idx.normalize() < today_ny]
-            rets = closes_prev.pct_change().dropna()
-            if len(rets) < 29:
+            ohlc = yf.Ticker(ativo).history(period="60d", interval="1d").dropna(subset=["Close"])
+            if len(iv_hist) < 2 or len(ohlc) < 32:
+                raise ValueError("histórico insuficiente")
+            def _datas(idx):
+                if idx.tz is not None:
+                    idx = idx.tz_convert(TIMEZONE_NY).tz_localize(None)
+                return idx.normalize()
+            iv_datas = _datas(iv_hist.index)
+            datas = _datas(ohlc.index)
+            closes = pd.Series(ohlc["Close"].to_numpy(dtype=float), index=datas)
+            rets = np.log(closes / closes.shift(1)).dropna()
+            bar_date = datas[-1]
+            iv_date = iv_datas[-1]
+            if pos_pregao:
+                # Último pregão encerrado (hoje após o fechamento, ou sexta
+                # no fim de semana): realizado dele contra a véspera, e o
+                # VIX1D dele precificando o próximo pregão.
+                sessao = bar_date
+                iv_hoje = float(iv_hist.iloc[-2]) / 100.0
+                iv_amanha = float(iv_hist.iloc[-1]) / 100.0
+                data_amanha = sessao + pd.tseries.offsets.BDay(1)
+                if data_amanha <= today_ny:
+                    data_amanha = today_ny + pd.tseries.offsets.BDay(1)
+            elif iv_date < today_ny:
+                # Pré-abertura: último VIX1D é o fechamento da véspera e
+                # precifica HOJE; amanhã só sai do VIX1D de hoje.
+                sessao = today_ny
+                iv_hoje = float(iv_hist.iloc[-1]) / 100.0
+                iv_amanha = None
+                data_amanha = today_ny + pd.tseries.offsets.BDay(1)
+            else:
+                # Intradiário: véspera precificou hoje; VIX1D de agora
+                # precifica o próximo pregão.
+                sessao = today_ny
+                iv_hoje = float(iv_hist.iloc[-2]) / 100.0
+                iv_amanha = float(iv_hist.iloc[-1]) / 100.0
+                data_amanha = today_ny + pd.tseries.offsets.BDay(1)
+            # Régua da sessão: 29 retornos log completos ANTES dela (planilha
+            # DESVIO-SAZIONAL QQQ, sem média); base = fechamento da véspera.
+            rets_antes = rets[rets.index < sessao]
+            closes_antes = closes[closes.index < sessao]
+            if len(rets_antes) < 29 or len(closes_antes) < 1:
                 raise ValueError("histórico insuficiente até D-1")
+            sigma_hist = float(rets_antes.iloc[-29:].std(ddof=1))
+            # Régua do painel (dia que o último VIX1D precifica): após o
+            # fechamento ela já inclui o retorno da sessão encerrada.
+            if pos_pregao:
+                rets_painel = rets[rets.index <= sessao]
+                sigma_painel = float(rets_painel.iloc[-29:].std(ddof=1))
+            else:
+                sigma_painel = sigma_hist
+            tem_barra = bar_date == sessao
+            barra = ohlc.iloc[-1] if tem_barra else None
             out[ativo] = {"iv": float(iv_hist.iloc[-1]) / 100.0,
+                          "iv_hoje": iv_hoje, "iv_amanha": iv_amanha,
+                          "data_sessao": sessao, "data_amanha": data_amanha,
                           "spot": float(closes.iloc[-1]),
-                          "sigma_hist": float(rets.iloc[-29:].std(ddof=1))}
+                          "base": float(closes_antes.iloc[-1]),
+                          "high": float(barra["High"]) if tem_barra else float("nan"),
+                          "low": float(barra["Low"]) if tem_barra else float("nan"),
+                          "sigma_hist": sigma_hist, "sigma_painel": sigma_painel}
         except Exception:
             out[ativo] = None
     return out
 
+
+def _iv_hoje_amanha(d, sigma_impl, razao) -> str:
+    """Precificação da sessão (VIX1D da véspera) vs realizado, e a do
+    próximo pregão. sigma_impl/razao são os do último VIX1D (painel)."""
+    sh = d["sigma_hist"]
+    partes = []
+    impl_hoje = d["iv_hoje"] / math.sqrt(252)
+    rotulo = f'Hoje ({d["data_sessao"].strftime("%d/%m")}) precificado'
+    if np.isfinite(d["high"]) and d["base"] > 0:
+        z_max = math.log(d["high"] / d["base"]) / sh
+        z_min = math.log(d["low"] / d["base"]) / sh
+        z_fec = math.log(d["spot"] / d["base"]) / sh
+        realizado = (f'máx {z_max:+.2f}σ · mín {z_min:+.2f}σ · '
+                     f'atual {z_fec:+.2f}σ')
+    else:
+        realizado = "pregão ainda não abriu"
+    partes.append(
+        f'<br><b>{rotulo}:</b> σ {impl_hoje*100:.2f}% '
+        f'(±{impl_hoje/sh:.2f}σ histórico) · <b>realizado:</b> {realizado}')
+    if d["iv_amanha"] is None:
+        partes.append(
+            f'<br><b>Amanhã ({d["data_amanha"].strftime("%d/%m")}) '
+            f'precificado:</b> ainda não — sai do VIX1D de hoje')
+    else:
+        impl_amanha = d["iv_amanha"] / math.sqrt(252)
+        partes.append(
+            f'<br><b>Amanhã ({d["data_amanha"].strftime("%d/%m")}) '
+            f'precificado:</b> σ {impl_amanha*100:.2f}% '
+            f'(±{impl_amanha/d["sigma_painel"]:.2f}σ histórico, '
+            f'±{d["spot"]*impl_amanha:,.1f} pontos)')
+    return "".join(partes)
 
 def render_iv_panel():
     """De acordo com a IV do dia: chance de fechar além de cada desvio
@@ -1454,7 +1540,7 @@ def _render_iv_cards():
                 st.info(f"{ativo}: IV indisponível agora.")
                 continue
             sigma_impl = d["iv"] / math.sqrt(252)
-            razao = sigma_impl / d["sigma_hist"]
+            razao = sigma_impl / d["sigma_painel"]
             linhas = []
             for z in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
                 # Probabilidades DE UM LADO (+zσ ou -zσ), que é como o nível
@@ -1471,19 +1557,18 @@ def _render_iv_cards():
             # < 0,1% => 3,09σ implícito.
             z_nulo_1 = 2.33 * razao
             z_nulo_01 = 3.09 * razao
-            # Dia que o VIX1D está precificando: durante o pregão é hoje;
-            # fora dele, o próximo dia útil.
-            agora_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
-            dia_precificado = agora_ny.normalize()
-            if agora_ny.time() >= RTH_CLOSE_ET or agora_ny.weekday() >= 5:
-                dia_precificado += pd.tseries.offsets.BDay(1)
+            # Dia que o último VIX1D precifica: pré-abertura é hoje (fechamento
+            # da véspera); intradiário/pós-fechamento é o próximo pregão.
+            dia_precificado = (d["data_sessao"] if d["iv_amanha"] is None
+                               else d["data_amanha"])
             leitura = ("1σ é nível fraco; alvo realista 1,5–2σ" if razao >= 1.2 else
                        "1σ é defesa forte" if razao <= 0.8 else "1σ faixa normal, 2σ extremo")
             st.markdown(
                 f'<div class="vm-card"><div class="vm-card-title">{"NQ" if ativo == "NQ=F" else ativo} · IV {d["iv"]*100:.1f}%</div>'
                 f'<div class="vm-card-sub">σ implícito/dia {sigma_impl*100:.2f}% · '
-                f'σ histórico 29 retornos {d["sigma_hist"]*100:.2f}% · razão {razao:.2f} · {leitura}</div>'
-                + "Probabilidades de <b>um lado</b> (+σ ou −σ):<br>"
+                f'σ histórico 29 retornos {d["sigma_painel"]*100:.2f}% · razão {razao:.2f} · {leitura}</div>'
+                + f'Probabilidades de <b>um lado</b> (+σ ou −σ) para '
+                + f'{dia_precificado.strftime("%d/%m")}:<br>' 
                 + "<br>".join(linhas)
                 + f'<br><b>Chance praticamente nula de fechar além (&lt;1% de um lado): {z_nulo_1:.2f}σ histórico</b>'
                 + f'<br>Chance ~zero (&lt;0,1% de um lado): {z_nulo_01:.2f}σ histórico'
@@ -1493,6 +1578,7 @@ def _render_iv_cards():
                 + f'<br>Alcance típico de um lado (máxima/mínima): {0.8*sigma_impl*100:.2f}% '
                 + f'({0.8*razao:.2f}σ histórico) · limite de alcance 90%: {1.64*sigma_impl*100:.2f}% '
                 + f'({1.64*razao:.2f}σ histórico)'
+                + _iv_hoje_amanha(d, sigma_impl, razao)
                 + f'<br>Amplitude típica prevista: {1.6*sigma_impl*100:.2f}% do spot</div>',
                 unsafe_allow_html=True)
     st.caption("IV de 1 dia via VIX1D (QQQ e NQ), fonte gratuita do Yahoo; no backtest foi o melhor "
