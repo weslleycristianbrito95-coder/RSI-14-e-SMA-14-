@@ -1589,7 +1589,10 @@ def _render_iv_cards():
                 # P(tocar o nível) = 2 x P(fechar além dele). Tocar e voltar
                 # ao centro é o comportamento normal, não exceção.
                 prob_toque = min(2 * prob_alem, 100.0)
-                linhas.append(f"{z:.1f}σ → toque no dia {prob_toque:.0f}% · fechar além {prob_alem:.1f}%")
+                linhas.append(
+                    f'<tr><td style="padding:2px 8px">{z:.1f}σ</td>'
+                    f'<td style="padding:2px 8px;text-align:right">{prob_toque:.0f}%</td>'
+                    f'<td style="padding:2px 8px;text-align:right">{prob_alem:.1f}%</td></tr>')
             # "chance nula" de um lado: P(fechar além) < 1% => 2,33σ implícito;
             # < 0,1% => 3,09σ implícito.
             z_nulo_1 = 2.33 * razao
@@ -1600,23 +1603,34 @@ def _render_iv_cards():
                                else d["data_amanha"])
             leitura = ("1σ é nível fraco; alvo realista 1,5–2σ" if razao >= 1.2 else
                        "1σ é defesa forte" if razao <= 0.8 else "1σ faixa normal, 2σ extremo")
+            nome = "NQ" if ativo == "NQ=F" else ativo
+            cor = UP if razao <= 0.8 else (DOWN if razao >= 1.2 else AMBER)
             st.markdown(
-                f'<div class="vm-card"><div class="vm-card-title">{"NQ" if ativo == "NQ=F" else ativo} · IV {d["iv"]*100:.1f}%</div>'
-                f'<div class="vm-card-sub">σ implícito/dia {sigma_impl*100:.2f}% · '
-                f'σ histórico 29 retornos {d["sigma_painel"]*100:.2f}% · razão {razao:.2f} · {leitura}</div>'
-                + f'Probabilidades de <b>um lado</b> (+σ ou −σ) para '
-                + f'{dia_precificado.strftime("%d/%m")}:<br>' 
-                + "<br>".join(linhas)
-                + f'<br><b>Chance praticamente nula de fechar além (&lt;1% de um lado): {z_nulo_1:.2f}σ histórico</b>'
-                + f'<br>Chance ~zero (&lt;0,1% de um lado): {z_nulo_01:.2f}σ histórico'
-                + f'<br><b>VIX1D precificando {dia_precificado.strftime("%d/%m/%Y")}: '
-                + f'sigma de {sigma_impl*100:.2f}% = ±{d["spot"]*sigma_impl:,.1f} pontos</b>'
-                + f'<br><b>Limite de alcance precificado: ±{razao:.2f}σ histórico</b>'
-                + f'<br>Alcance típico de um lado (máxima/mínima): {0.8*sigma_impl*100:.2f}% '
-                + f'({0.8*razao:.2f}σ histórico) · limite de alcance 90%: {1.64*sigma_impl*100:.2f}% '
-                + f'({1.64*razao:.2f}σ histórico)'
+                f'<div class="vm-card">'
+                f'<div style="display:flex;justify-content:space-between;align-items:baseline">'
+                f'<span style="font-size:1.3rem;font-weight:800">{nome}</span>'
+                f'<span style="color:{cor};font-weight:700">{leitura}</span></div>'
+                f'<div style="display:flex;gap:18px;margin:8px 0;flex-wrap:wrap">'
+                f'<div><div class="vm-card-sub">Limite precificado {dia_precificado.strftime("%d/%m")}</div>'
+                f'<div style="font-size:1.9rem;font-weight:800;color:{cor}">±{razao:.2f}σ</div></div>'
+                f'<div><div class="vm-card-sub">Sigma do dia</div>'
+                f'<div style="font-size:1.9rem;font-weight:800">±{d["spot"]*sigma_impl:,.0f} pts</div></div>'
+                f'<div><div class="vm-card-sub">Razão IV/histórico</div>'
+                f'<div style="font-size:1.9rem;font-weight:800">{razao:.2f}</div></div></div>'
+                + _iv_barra(d)
                 + _iv_hoje_amanha(d, sigma_impl, razao)
-                + f'<br>Amplitude típica prevista: {1.6*sigma_impl*100:.2f}% do spot</div>',
+                + f'<div style="margin-top:10px" class="vm-card-sub">Probabilidade de um lado (+σ ou −σ) em {dia_precificado.strftime("%d/%m")}</div>'
+                + '<table style="width:100%;border-collapse:collapse;font-size:.85rem">'
+                + '<tr style="color:#9fb3c8"><td style="padding:2px 8px">Desvio</td>'
+                + '<td style="padding:2px 8px;text-align:right">Tocar no dia</td>'
+                + '<td style="padding:2px 8px;text-align:right">Fechar além</td></tr>'
+                + "".join(linhas) + '</table>'
+                + f'<div style="margin-top:8px;font-size:.8rem;color:#9fb3c8">'
+                + f'VIX1D {d["iv"]*100:.1f}% · σ implícito {sigma_impl*100:.2f}% · '
+                + f'σ histórico 29 retornos {d["sigma_painel"]*100:.2f}% · '
+                + f'alcance típico ±{0.8*razao:.2f}σ · limite 90% ±{1.64*razao:.2f}σ · '
+                + f'amplitude típica {1.6*sigma_impl*100:.2f}% · '
+                + f'chance &lt;1% além de {z_nulo_1:.2f}σ</div></div>',
                 unsafe_allow_html=True)
     st.caption("IV de 1 dia via VIX1D (QQQ e NQ), fonte gratuita do Yahoo; no backtest foi o melhor "
                "previsor do tamanho do dia seguinte. σ histórico = 29 retornos "
