@@ -1500,7 +1500,22 @@ def _iv_barra(d) -> str:
     limite = impl_hoje / sh
     def pos(z):
         return max(0.0, min(100.0, (z + 2) / 4 * 100))
-    html = ('<div style="position:relative;height:34px;margin:10px 0 2px;'
+    # A régua é da sessão (precificado da véspera vs realizado dela); os
+    # números grandes do cartão são do próximo pregão. Sem o título com a
+    # data, os dois dias se misturam na leitura.
+    if np.isfinite(d["high"]) and d["base"] > 0:
+        z_max = math.log(d["high"]/d["base"])/sh
+        z_min = math.log(d["low"]/d["base"])/sh
+        if z_max <= limite and z_min >= -limite:
+            veredito = '<span style="color:#10b981;font-weight:700">✓ dentro da faixa</span>'
+        else:
+            lado = "para cima" if z_max > limite else "para baixo"
+            veredito = f'<span style="color:#f59e0b;font-weight:700">rompeu a faixa {lado}</span>'
+    else:
+        veredito = "pregão ainda não abriu"
+    html = (f'<div class="vm-card-sub" style="margin-top:10px">Hoje '
+            f'({d["data_sessao"].strftime("%d/%m")}) — precificado vs realizado · {veredito}</div>')
+    html += ('<div style="position:relative;height:34px;margin:4px 0 2px;'
             'background:rgba(255,255,255,.06);border-radius:8px">')
     # faixa precificada
     html += (f'<div style="position:absolute;left:{pos(-limite):.1f}%;'
@@ -1614,9 +1629,13 @@ def _render_iv_cards():
                 f'<div><div class="vm-card-sub">Limite precificado {dia_precificado.strftime("%d/%m")}</div>'
                 f'<div style="font-size:1.9rem;font-weight:800;color:{cor}">±{razao:.2f}σ</div></div>'
                 f'<div><div class="vm-card-sub">Sigma do dia</div>'
-                f'<div style="font-size:1.9rem;font-weight:800">±{d["spot"]*sigma_impl:,.0f} pts</div></div>'
-                f'<div><div class="vm-card-sub">Razão IV/histórico</div>'
-                f'<div style="font-size:1.9rem;font-weight:800">{razao:.2f}</div></div></div>'
+                f'<div style="font-size:1.9rem;font-weight:800">±{d["spot"]*sigma_impl:,.0f} pts</div></div></div>'
+                # Limite precificado e razão são o mesmo número; no lugar da
+                # repetição, a faixa em preço, que é onde ele marca no gráfico.
+                # Linha própria: em coluna estreita ela não quebra o cartão.
+                f'<div style="font-size:1.05rem"><span class="vm-card-sub">Faixa precificada (preço):</span> '
+                f'<b>{d["spot"]*(1-sigma_impl):,.{1 if d["spot"] < 2000 else 0}f} – '
+                f'{d["spot"]*(1+sigma_impl):,.{1 if d["spot"] < 2000 else 0}f}</b></div>'
                 + _iv_barra(d)
                 + _iv_hoje_amanha(d, sigma_impl, razao)
                 + f'<div style="margin-top:10px" class="vm-card-sub">Probabilidade de um lado (+σ ou −σ) em {dia_precificado.strftime("%d/%m")}</div>'
@@ -1626,7 +1645,7 @@ def _render_iv_cards():
                 + '<td style="padding:2px 8px;text-align:right">Fechar além</td></tr>'
                 + "".join(linhas) + '</table>'
                 + f'<div style="margin-top:8px;font-size:.8rem;color:#9fb3c8">'
-                + f'VIX1D {d["iv"]*100:.1f}% · σ implícito {sigma_impl*100:.2f}% · '
+                + f'VIX1D {d["iv"]*100:.1f}% · σ implícito {sigma_impl*100:.2f}% · razão {razao:.2f} · '
                 + f'σ histórico 29 retornos {d["sigma_painel"]*100:.2f}% · '
                 + f'alcance típico ±{0.8*razao:.2f}σ · limite 90% ±{1.64*razao:.2f}σ · '
                 + f'amplitude típica {1.6*sigma_impl*100:.2f}% · '
