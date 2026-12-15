@@ -1423,7 +1423,7 @@ def _iv_inputs():
     agora_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
     today_ny = agora_ny.tz_localize(None).normalize()
     pos_pregao = agora_ny.weekday() >= 5 or agora_ny.time() >= RTH_CLOSE_ET
-    for ativo, iv_ticker in (("QQQ", "^VIX1D"), ("NQ=F", "^VIX1D"), ("MNQ=F", "^VIX1D")):
+    for ativo, iv_ticker in (("QQQ", "^VIX1D"), ("MNQ=F", "^VIX1D")):
         try:
             iv_hist = yf.Ticker(iv_ticker).history(period="5d", interval="1d")["Close"].dropna()
             ohlc = yf.Ticker(ativo).history(period="60d", interval="1d").dropna(subset=["Close"])
@@ -1603,14 +1603,14 @@ def _iv_hoje_amanha(d, sigma_impl, razao) -> str:
 def render_iv_panel():
     """De acordo com a IV do dia: chance de fechar além de cada desvio
     histórico e o desvio onde a chance fica praticamente nula (<1% e <0,1%)."""
-    with st.expander("Volatilidade implícita × desvios do z-score (QQQ / NQ / MNQ)", expanded=True):
+    with st.expander("Volatilidade implícita × desvios do z-score (QQQ / MNQ)", expanded=True):
         _render_iv_cards()
 
 
 def _render_iv_cards():
     dados = _iv_inputs()
-    cols = st.columns(3)
-    for col, ativo in zip(cols, ("QQQ", "NQ=F", "MNQ=F")):
+    cols = st.columns(2)
+    for col, ativo in zip(cols, ("QQQ", "MNQ=F")):
         d = dados.get(ativo)
         with col:
             if not d or not np.isfinite(d["sigma_hist"]) or d["sigma_hist"] <= 0:
