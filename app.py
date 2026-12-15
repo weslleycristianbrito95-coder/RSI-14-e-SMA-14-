@@ -1423,7 +1423,7 @@ def _iv_inputs():
     agora_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
     today_ny = agora_ny.tz_localize(None).normalize()
     pos_pregao = agora_ny.weekday() >= 5 or agora_ny.time() >= RTH_CLOSE_ET
-    for ativo, iv_ticker in (("QQQ", "^VIX1D"), ("NQ=F", "^VIX1D")):
+    for ativo, iv_ticker in (("QQQ", "^VIX1D"), ("NQ=F", "^VIX1D"), ("MNQ=F", "^VIX1D")):
         try:
             iv_hist = yf.Ticker(iv_ticker).history(period="5d", interval="1d")["Close"].dropna()
             ohlc = yf.Ticker(ativo).history(period="60d", interval="1d").dropna(subset=["Close"])
@@ -1483,6 +1483,10 @@ def _iv_inputs():
                           "iv_hoje": iv_hoje, "iv_amanha": iv_amanha,
                           "data_sessao": sessao, "data_amanha": data_amanha,
                           "spot": float(closes.iloc[-1]),
+                          # Centro da faixa do dia precificado: fechamento
+                          # da véspera dele. Pós-fechamento, mesmo antes da
+                          # meia-noite, já é o fechamento de hoje.
+                          "centro_faixa": _fechamento_5m(ativo, sessao, closes, pos_pregao, iv_amanha, closes_antes),
                           "base": float(closes_antes.iloc[-1]),
                           "high": float(barra["High"]) if tem_barra else float("nan"),
                           "low": float(barra["Low"]) if tem_barra else float("nan"),
@@ -1490,6 +1494,27 @@ def _iv_inputs():
         except Exception:
             out[ativo] = None
     return out
+
+
+def _fechamento_5m(ativo, sessao, closes, pos_pregao, iv_amanha, closes_antes) -> float:
+    """Fechamento do dia = close do último candle de 5 minutos do pregão
+    (último candle iniciado antes das 16:00 ET da sessão), direto do Yahoo.
+    Pré-abertura, o centro é o fechamento da véspera."""
+    if iv_amanha is None and not pos_pregao:
+        return float(closes_antes.iloc[-1])
+    try:
+        intr = yf.Ticker(ativo).history(period="5d", interval="5m").dropna(subset=["Close"])
+        idx = intr.index
+        if idx.tz is not None:
+            idx = idx.tz_convert(TIMEZONE_NY).tz_localize(None)
+        intr = intr.assign(_t=idx)
+        do_dia = intr[(intr["_t"].dt.normalize() == sessao)
+                      & (intr["_t"].dt.time < RTH_CLOSE_ET)]
+        if not do_dia.empty:
+            return float(do_dia["Close"].iloc[-1])
+    except Exception:
+        pass
+    return float(closes.iloc[-1])
 
 
 def _iv_barra(d) -> str:
@@ -1578,14 +1603,14 @@ def _iv_hoje_amanha(d, sigma_impl, razao) -> str:
 def render_iv_panel():
     """De acordo com a IV do dia: chance de fechar além de cada desvio
     histórico e o desvio onde a chance fica praticamente nula (<1% e <0,1%)."""
-    with st.expander("Volatilidade implícita × desvios do z-score (QQQ / NQ)", expanded=True):
+    with st.expander("Volatilidade implícita × desvios do z-score (QQQ / NQ / MNQ)", expanded=True):
         _render_iv_cards()
 
 
 def _render_iv_cards():
     dados = _iv_inputs()
-    cols = st.columns(2)
-    for col, ativo in zip(cols, ("QQQ", "NQ=F")):
+    cols = st.columns(3)
+    for col, ativo in zip(cols, ("QQQ", "NQ=F", "MNQ=F")):
         d = dados.get(ativo)
         with col:
             if not d or not np.isfinite(d["sigma_hist"]) or d["sigma_hist"] <= 0:
@@ -1618,7 +1643,7 @@ def _render_iv_cards():
                                else d["data_amanha"])
             leitura = ("1σ é nível fraco; alvo realista 1,5–2σ" if razao >= 1.2 else
                        "1σ é defesa forte" if razao <= 0.8 else "1σ faixa normal, 2σ extremo")
-            nome = "NQ" if ativo == "NQ=F" else ativo
+            nome = ativo.replace("=F", "")
             cor = UP if razao <= 0.8 else (DOWN if razao >= 1.2 else AMBER)
             st.markdown(
                 f'<div class="vm-card">'
@@ -1634,8 +1659,8 @@ def _render_iv_cards():
                 # repetição, a faixa em preço, que é onde ele marca no gráfico.
                 # Linha própria: em coluna estreita ela não quebra o cartão.
                 f'<div style="font-size:1.05rem"><span class="vm-card-sub">Faixa precificada (preço):</span> '
-                f'<b>{d["spot"]*(1-sigma_impl):,.{1 if d["spot"] < 2000 else 0}f} – '
-                f'{d["spot"]*(1+sigma_impl):,.{1 if d["spot"] < 2000 else 0}f}</b></div>'
+                f'<b>{d["centro_faixa"]*(1-sigma_impl):,.{1 if d["spot"] < 2000 else 0}f} – '
+                f'{d["centro_faixa"]*(1+sigma_impl):,.{1 if d["spot"] < 2000 else 0}f}</b></div>'
                 + _iv_barra(d)
                 + _iv_hoje_amanha(d, sigma_impl, razao)
                 + f'<div style="margin-top:10px" class="vm-card-sub">Probabilidade de um lado (+σ ou −σ) em {dia_precificado.strftime("%d/%m")}</div>'
