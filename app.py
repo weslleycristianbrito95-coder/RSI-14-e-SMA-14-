@@ -1443,7 +1443,11 @@ def _iv_inputs():
                 # Último pregão encerrado (hoje após o fechamento, ou sexta
                 # no fim de semana): realizado dele contra a véspera, e o
                 # VIX1D dele precificando o próximo pregão.
-                sessao = bar_date
+                # Sessão é o último dia útil até hoje, mesmo se a barra
+                # diária do Yahoo ainda não virou para ela.
+                sessao = today_ny
+                while sessao.weekday() >= 5:
+                    sessao -= pd.Timedelta(days=1)
                 iv_hoje = float(iv_hist.iloc[-2]) / 100.0
                 iv_amanha = float(iv_hist.iloc[-1]) / 100.0
                 data_amanha = sessao + pd.tseries.offsets.BDay(1)
@@ -1479,6 +1483,10 @@ def _iv_inputs():
                 sigma_painel = sigma_hist
             tem_barra = bar_date == sessao
             barra = ohlc.iloc[-1] if tem_barra else None
+            realizado = _realizado_5m(ativo, sessao)
+            if realizado is None and tem_barra:
+                realizado = (float(barra["High"]), float(barra["Low"]),
+                             float(barra["Close"]))
             out[ativo] = {"iv": float(iv_hist.iloc[-1]) / 100.0,
                           "iv_hoje": iv_hoje, "iv_amanha": iv_amanha,
                           "data_sessao": sessao, "data_amanha": data_amanha,
@@ -1488,12 +1496,34 @@ def _iv_inputs():
                           # meia-noite, já é o fechamento de hoje.
                           "centro_faixa": _fechamento_5m(ativo, sessao, closes, pos_pregao, iv_amanha, closes_antes),
                           "base": float(closes_antes.iloc[-1]),
-                          "high": float(barra["High"]) if tem_barra else float("nan"),
-                          "low": float(barra["Low"]) if tem_barra else float("nan"),
+                          "high": realizado[0] if realizado else float("nan"),
+                          "low": realizado[1] if realizado else float("nan"),
+                          "spot_sessao": realizado[2] if realizado else float("nan"),
                           "sigma_hist": sigma_hist, "sigma_painel": sigma_painel}
         except Exception:
             out[ativo] = None
     return out
+
+
+def _realizado_5m(ativo, sessao):
+    """Máxima, mínima e último preço da sessão pelos candles de 5 minutos
+    do Yahoo (a barra diária pode ainda não ter virado para a sessão)."""
+    try:
+        intr = yf.Ticker(ativo).history(period="5d", interval="5m").dropna(subset=["Close"])
+        idx = intr.index
+        if idx.tz is not None:
+            idx = idx.tz_convert(TIMEZONE_NY).tz_localize(None)
+        intr = intr.assign(_t=idx)
+        corte = time(17, 0) if ativo.endswith("=F") else RTH_CLOSE_ET
+        do_dia = intr[(intr["_t"].dt.normalize() == sessao)
+                      & (intr["_t"].dt.time >= RTH_OPEN_ET)
+                      & (intr["_t"].dt.time < corte)]
+        if do_dia.empty:
+            return None
+        return (float(do_dia["High"].max()), float(do_dia["Low"].min()),
+                float(do_dia["Close"].iloc[-1]))
+    except Exception:
+        return None
 
 
 def _fechamento_5m(ativo, sessao, closes, pos_pregao, iv_amanha, closes_antes) -> float:
@@ -1558,7 +1588,7 @@ def _iv_barra(d) -> str:
     if np.isfinite(d["high"]) and d["base"] > 0:
         z_max = math.log(d["high"]/d["base"])/sh
         z_min = math.log(d["low"]/d["base"])/sh
-        z_at = math.log(d["spot"]/d["base"])/sh
+        z_at = math.log(d.get("spot_sessao", d["spot"])/d["base"])/sh
         html += (f'<div style="position:absolute;left:{pos(z_min):.1f}%;'
                  f'width:{max(pos(z_max)-pos(z_min),1):.1f}%;top:13px;height:8px;'
                  f'background:#f59e0b;border-radius:4px"></div>')
@@ -1581,7 +1611,7 @@ def _iv_hoje_amanha(d, sigma_impl, razao) -> str:
     if np.isfinite(d["high"]) and d["base"] > 0:
         z_max = math.log(d["high"] / d["base"]) / sh
         z_min = math.log(d["low"] / d["base"]) / sh
-        z_fec = math.log(d["spot"] / d["base"]) / sh
+        z_fec = math.log(d.get("spot_sessao", d["spot"]) / d["base"]) / sh
         realizado = (f'máx {z_max:+.2f}σ · mín {z_min:+.2f}σ · '
                      f'atual {z_fec:+.2f}σ')
     else:
