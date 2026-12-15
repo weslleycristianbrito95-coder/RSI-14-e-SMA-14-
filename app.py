@@ -1499,7 +1499,14 @@ def _iv_inputs():
                           # Centro da faixa do dia precificado: fechamento
                           # da véspera dele. Pós-fechamento, mesmo antes da
                           # meia-noite, já é o fechamento de hoje.
-                          "centro_faixa": _fechamento_5m(ativo, sessao, closes, pos_pregao, iv_amanha, closes_antes),
+                          # Centro da faixa: fechamento do último candle
+                          # de 5m do último dia útil (hoje, mesmo antes da
+                          # meia-noite), p/ QQQ e MNQ.
+                          "centro_faixa": _fechamento_5m(
+                              ativo,
+                              (today_ny - pd.tseries.offsets.BDay(
+                                  0 if today_ny.weekday() < 5 else today_ny.weekday() - 4)),
+                              closes, pos_pregao, iv_amanha, closes_antes),
                           "base": float(closes_antes.iloc[-1]),
                           "high": realizado[0] if realizado else float("nan"),
                           "low": realizado[1] if realizado else float("nan"),
