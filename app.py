@@ -1423,7 +1423,7 @@ def _iv_inputs():
     today_ny = agora_ny.tz_localize(None).normalize()
     pos_pregao = agora_ny.weekday() >= 5 or agora_ny.time() >= RTH_CLOSE_ET
     for ativo, iv_ticker in (("QQQ", "^VIX1D"), ("^NDX", "^VIX1D"),
-                             ("ES=F", "^VIX1D"), ("SPY", "^VIX1D")):
+                             ("^GSPC", "^VIX1D"), ("SPY", "^VIX1D")):
         try:
             iv_hist = yf.Ticker(iv_ticker).history(period="5d", interval="1d")["Close"].dropna()
             ohlc = yf.Ticker(ativo).history(period="60d", interval="1d").dropna(subset=["Close"])
@@ -1717,14 +1717,14 @@ def render_fx_nq_panel(summary_df, rsi_col):
 def render_iv_panel():
     """De acordo com a IV do dia: chance de fechar além de cada desvio
     histórico e o desvio onde a chance fica praticamente nula (<1% e <0,1%)."""
-    with st.expander("Volatilidade implícita × desvios do z-score (QQQ / NDX / ES / SPY)", expanded=True):
+    with st.expander("Volatilidade implícita × desvios do z-score (QQQ / NDX / SPX / SPY)", expanded=True):
         _render_iv_cards()
 
 
 def _render_iv_cards():
     dados = _iv_inputs()
     cols = st.columns(2) + st.columns(2)
-    for col, ativo in zip(cols, ("QQQ", "^NDX", "ES=F", "SPY")):
+    for col, ativo in zip(cols, ("QQQ", "^NDX", "^GSPC", "SPY")):
         d = dados.get(ativo)
         with col:
             if not d or not np.isfinite(d["sigma_hist"]) or d["sigma_hist"] <= 0:
@@ -1757,7 +1757,7 @@ def _render_iv_cards():
                                else d["data_amanha"])
             leitura = ("1σ é nível fraco; alvo realista 1,5–2σ" if razao >= 1.2 else
                        "1σ é defesa forte" if razao <= 0.8 else "1σ faixa normal, 2σ extremo")
-            nome = ativo.replace("=F", "").replace("^", "")
+            nome = {"^GSPC": "SPX"}.get(ativo, ativo.replace("=F", "").replace("^", ""))
             cor = UP if razao <= 0.8 else (DOWN if razao >= 1.2 else AMBER)
             st.markdown(
                 f'<div class="vm-card">'
