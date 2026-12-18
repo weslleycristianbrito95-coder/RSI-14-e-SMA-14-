@@ -118,10 +118,9 @@ TICKERS = [t for g in TICKER_GROUPS.values() for t in g]
 GROUP_OF = {t: g for g, ts in TICKER_GROUPS.items() for t in ts}
 VWAP_ELIGIBLE_TICKERS = {"SPY", "QQQ", "SMH", "IGV", "XLK", "XLC", "XLY", "XLF", "KBE", "KRE", "KBWB",
                          "HYG", "IEF", "SHY", "AAPL", "NVDA", "MSFT", "AMZN", "MU", "AMD", "TSLA"}
-INVERTED_TICKERS = {"^VIX", "DX-Y.NYB", "IEF", "SHY"}
+INVERTED_TICKERS = set()  # função de invertido removida a pedido dele
 Z_CARD_EXCLUDED = {"^VIX", "DX-Y.NYB"}
-LABELS = {"^GSPC": "US500", "^DJI": "US30", "^NDX": "USTECH100", "^VIX": "VIX (inv)",
-          "DX-Y.NYB": "DXY (inv)", "IEF": "IEF (inv)", "SHY": "SHY (inv)"}
+LABELS = {"^GSPC": "US500", "^DJI": "US30", "^NDX": "USTECH100", "^VIX": "VIX", "DX-Y.NYB": "DXY", "IEF": "IEF", "SHY": "SHY"}
 DEFAULT_RSS_WEIGHTS = {"^GSPC": 1.50, "^NDX": 1.50, "^VIX": 1.50, "DX-Y.NYB": 1.25,
                        "SPY": 1.25, "QQQ": 1.25, "HYG": 1.25, "XLF": 1.25}
 GEX_UNIVERSE = ["QQQ", "SPY", "^NDX", "^SPX", "IWM", "DIA", "NVDA", "TSLA", "AAPL", "MSFT", "AMZN"]
@@ -1644,6 +1643,76 @@ def _iv_hoje_amanha(d, sigma_impl, razao) -> str:
             f'±{d["spot"]*impl_amanha:,.1f} pontos)')
     return "".join(partes)
 
+# Leitura FX -> NQ: para cada par, RSI 15m acima/abaixo da média é bom ou
+# ruim para o NQ. sinal=+1: par subindo (RSI acima da média) ajuda o NQ;
+# sinal=-1: par subindo atrapalha. USDJPY subindo = iene fraco/carry vivo
+# (ajuda); EURUSD/GBPUSD caindo = dólar forte (atrapalha).
+FX_NQ = {
+    "EURUSD=X": (+1, "dólar fraco contra o euro ajuda; dólar forte pressiona"),
+    "GBPUSD=X": (+1, "dólar fraco contra a libra ajuda; dólar forte pressiona"),
+    "USDJPY=X": (+1, "iene fraco = carry vivo, sustenta; iene forte = desmonte"),
+    "AUDUSD=X": (+1, "moeda de risco subindo = apetite a risco"),
+    "NZDUSD=X": (+1, "moeda de risco subindo = apetite a risco"),
+    "AUDJPY=X": (+1, "carry AUD/JPY vivo sustenta risco"),
+    "NZDJPY=X": (+1, "carry NZD/JPY vivo sustenta risco"),
+    "USDCHF=X": (-1, "franco fraco/dólar forte pressiona; franco forte alivia"),
+    "MXNUSD=X": (+1, "peso forte = risco emergente comprado"),
+}
+
+def render_fx_nq_panel(summary_df, rsi_col):
+    """Painel: cada par de moedas é positivo ou negativo para o NQ agora
+    (RSI 15m vs média), com a soma e o veredito de força."""
+    linhas, pontos = [], 0
+    for ticker, (sinal, porque) in FX_NQ.items():
+        nome = ticker.replace("=X", "")
+        row = summary_df[summary_df["Ativo"] == nome]
+        if row.empty:
+            linhas.append((nome, "sem dados", 0, porque, None))
+            continue
+        r = row.iloc[0]
+        acima = str(r["Status 15m"]).startswith("ACIMA")
+        voto = sinal if acima else -sinal
+        pontos += voto
+        linhas.append((nome, "acima da média" if acima else "abaixo da média",
+                       voto, porque, float(r[rsi_col])))
+    n = sum(1 for l in linhas if l[2] != 0)
+    if n == 0:
+        return
+    if pontos >= 5:
+        veredito, cor = "FORTE PARA ALTA", UP
+    elif pontos >= 2:
+        veredito, cor = "positivo para alta, sem força", UP
+    elif pontos <= -5:
+        veredito, cor = "FORTE PARA BAIXA", DOWN
+    elif pontos <= -2:
+        veredito, cor = "negativo para alta, sem força", DOWN
+    else:
+        veredito, cor = "neutro / dividido", AMBER
+    with st.expander("Pares de moedas → leitura para o NQ (RSI 15m vs média)",
+                     expanded=True):
+        st.markdown(
+            f'<div style="font-size:1.4rem;font-weight:800;color:{cor}">'
+            f'Mercado FX: {veredito} '
+            f'<span style="font-size:1rem">({pontos:+d} de {n} pares)</span></div>',
+            unsafe_allow_html=True)
+        for nome, status, voto, porque, rsi in linhas:
+            if voto > 0:
+                selo, c = "POSITIVO para o NQ", UP
+            elif voto < 0:
+                selo, c = "NEGATIVO para o NQ", DOWN
+            else:
+                selo, c = "sem leitura", AMBER
+            rsi_txt = f" · RSI {rsi:.0f}" if rsi is not None else ""
+            st.markdown(
+                f'**{nome}** {status}{rsi_txt} → '
+                f'<span style="color:{c};font-weight:700">{selo}</span> '
+                f'<span class="vm-card-sub">({porque})</span>',
+                unsafe_allow_html=True)
+        st.caption("Soma dos votos dos pares: +5 ou mais = forte para alta; "
+                   "-5 ou menos = forte para baixa; entre -1 e +1 = neutro. "
+                   "Leitura de pano de fundo, não sinal de entrada.")
+
+
 def render_iv_panel():
     """De acordo com a IV do dia: chance de fechar além de cada desvio
     histórico e o desvio onde a chance fica praticamente nula (<1% e <0,1%)."""
@@ -1841,6 +1910,7 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
     rss_eq_val, rss_eq_regime, rss_eq_color = calculate_unweighted_rss(rss_detail_df)
 
     render_iv_panel()
+    render_fx_nq_panel(summary_df, rsi_col)
     render_summary_panel(counts, score, rss_val, rss_regime, rss_color,
                          rss_eq_val, rss_eq_regime, rss_eq_color,
                          live_total, total, median_age)
