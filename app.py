@@ -2319,10 +2319,16 @@ def _planilha_side(df, is_call, spot, T, r, q, iv_ref=np.nan):
     if out.empty:
         return out.assign(delta=[], gamma=[])
     K = out["strike"].to_numpy(dtype=float)
-    # Delta/gamma com a IV ATM do vencimento; sem ela, IV de cada strike.
-    sigma = (np.full(len(out), float(iv_ref))
-             if np.isfinite(iv_ref) and iv_ref > 0
-             else out["iv"].to_numpy(dtype=float))
+    # Delta/gamma com a IV de cada strike, como a CBOE entrega o gamma,
+    # limitada a 0,6x–1,8x a IV ATM: preserva o skew (put abaixo do spot
+    # com IV maior alarga o gamma e desloca a Put Wall para baixo, igual
+    # ao gráfico oficial) sem deixar IV de asa zerada/esticada inflar o
+    # gamma longe do spot. Sem IV ATM válida, usa a IV de cada strike.
+    iv_strike = out["iv"].to_numpy(dtype=float)
+    if np.isfinite(iv_ref) and iv_ref > 0:
+        sigma = np.clip(iv_strike, 0.6 * float(iv_ref), 1.8 * float(iv_ref))
+    else:
+        sigma = iv_strike
     out["delta"] = bsm_delta(spot, K, T, sigma, r, q, np.full(len(out), is_call))
     out["gamma"] = bsm_gamma(spot, K, T, sigma, r, q)
     return out
@@ -2384,7 +2390,7 @@ def _planilha_chart(res, col, title, spot, call_wall, put_wall):
     d = res.dropna(subset=[col])
     colors = [UP_VIVO if v >= 0 else DOWN_VIVO for v in d[col]]
     fig = go.Figure(go.Bar(
-        x=d["strike"], y=d[col],
+        x=d["strike"], y=d[col], width=0.85,
         marker=dict(color=colors, opacity=1.0, line=dict(color=colors, width=1.2)),
         hovertemplate="Strike %{x:,.0f}<br>%{y:,.0f}<extra></extra>"))
     for xv, cor, dash, txt in ((spot, "#ffffff", "dash", "Spot"),
@@ -2396,7 +2402,7 @@ def _planilha_chart(res, col, title, spot, call_wall, put_wall):
         title=title, xaxis_title="Strike", height=430, template="plotly_dark",
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(255,255,255,0.06)",
         margin=dict(l=10, r=10, t=50, b=10), font=dict(color="#ffffff", size=13),
-        xaxis=dict(range=[spot * 0.90, spot * 1.10],
+        xaxis=dict(range=[spot * 0.965, spot * 1.035],
                    gridcolor="rgba(255,255,255,0.18)",
                    zerolinecolor="rgba(255,255,255,0.45)"),
         yaxis=dict(gridcolor="rgba(255,255,255,0.18)",
@@ -2438,7 +2444,8 @@ def render_gex_planilha():
     st.caption(
         "Mesmas fórmulas da planilha (Gamma/Delta × Open Interest × Volume), "
         "com a cadeia do Yahoo Finance. Delta/gamma calculados por Black-Scholes "
-        "com a IV ATM do Yahoo: a quantidade pode diferir da CBOE, a proporção por "
+        "com a IV de cada strike do Yahoo (limitada a 0,6x–1,8x a IV ATM, "
+        "para preservar o skew sem inflar as asas): a quantidade pode diferir da CBOE, a proporção por "
         "strike e a wall são as mesmas. GEX acumulado + DEX mostram o viés do dia.")
     col_ativo, col_botao = st.columns([1, 3])
     symbol = col_ativo.selectbox("Ativo", ["QQQ", "SPY", "^NDX", "^SPX"],
@@ -2514,7 +2521,7 @@ def render_gex_planilha():
         template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(255,255,255,0.06)", margin=dict(l=10, r=10, t=50, b=10),
         font=dict(color="#ffffff", size=13),
-        xaxis=dict(range=[spot * 0.90, spot * 1.10],
+        xaxis=dict(range=[spot * 0.965, spot * 1.035],
                    gridcolor="rgba(255,255,255,0.18)"),
         yaxis=dict(gridcolor="rgba(255,255,255,0.18)"), showlegend=False)
     stretch(st.plotly_chart, fig_acum, key="planilha_chart_acum",
