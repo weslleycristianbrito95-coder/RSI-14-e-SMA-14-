@@ -2420,7 +2420,7 @@ def _planilha_chart(res, col, title, spot, call_wall, put_wall):
     return fig
 
 
-def _planilha_buscar(symbol="QQQ", max_vencimentos=3):
+def _planilha_buscar(symbol="QQQ", max_vencimentos=1):  # só 0DTE, a pedido dele
     """Busca os vencimentos mais próximos no Yahoo e calcula pela planilha."""
     tk = yf.Ticker(symbol)
     now_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
@@ -2434,6 +2434,7 @@ def _planilha_buscar(symbol="QQQ", max_vencimentos=3):
             d = dia + pd.Timedelta(days=i)
             if d.weekday() < 5:
                 candidatas.append(d.strftime("%Y-%m-%d"))
+                break  # só o 0DTE
         all_exps = tuple(candidatas)
         exp_ts = {e: _exp_str_to_ts(e) for e in all_exps}
         fonte = "datas-candidatas"
@@ -2481,7 +2482,7 @@ def render_gex_planilha():
     if col_botao.button("Buscar no Yahoo Finance", key="planilha_buscar"):
         try:
             with st.spinner("Buscando cadeia no Yahoo Finance..."):
-                st.session_state["gex_planilha"] = _planilha_buscar(symbol, 3)
+                st.session_state["gex_planilha"] = _planilha_buscar(symbol, 1)
         except Exception as exc:
             st.error(f"Falha no Yahoo Finance: {exc} "
                      "Nenhum número velho é mostrado; tente de novo ou use o CSV da CBOE.")
