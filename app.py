@@ -1132,6 +1132,23 @@ def fetch_and_process_data(tickers, rsi_len, ma_len, include_extended, closed_on
 
             # Z igual à planilha DESVIO-SAZIONAL QQQ: 29 retornos log completos até D-1, sem média
             z_raw = zscore_today(float(df["Close"].iloc[-1]), closes_prev, Z_WINDOW)
+            # Z da abertura (gap): abertura de hoje vs base D-1, mesmo sigma29
+            # congelado. É o z do backtest de viés (QQQ desde 1999).
+            z_open, base_d1, sigma29, open_hoje = np.nan, np.nan, np.nan, np.nan
+            if not df_d.empty and {"Open", "Close"}.issubset(df_d.columns) \
+                    and len(closes_prev) >= Z_WINDOW + 1:
+                idx_d = df_d.index
+                if idx_d.tz is not None:
+                    idx_d = idx_d.tz_convert(TIMEZONE_NY)
+                datas_d = idx_d.tz_localize(None).normalize()
+                hoje_d = df_d[datas_d == today_ny]
+                rets_d = np.log(closes_prev / closes_prev.shift(1)).dropna()
+                if not hoje_d.empty and len(rets_d) >= Z_WINDOW:
+                    open_hoje = float(hoje_d["Open"].iloc[0])
+                    base_d1 = float(closes_prev.iloc[-1])
+                    sigma29 = float(rets_d.iloc[-Z_WINDOW:].std(ddof=1))
+                    if open_hoje > 0 and base_d1 > 0 and sigma29 > 0:
+                        z_open = float(np.log(open_hoje / base_d1) / sigma29)
 
             df["Spread"] = df["RSI"] - df["RSI_MA"]
             df["Acima_Media"] = df["RSI"] > df["RSI_MA"]
@@ -1139,6 +1156,10 @@ def fetch_and_process_data(tickers, rsi_len, ma_len, include_extended, closed_on
             df["Above_EMA8_30m"] = above_ema8_30m
             df["VWAP_RTH"] = vwap_rth
             df["Above_VWAP_RTH"] = above_vwap_rth
+            df["Z_Open"] = z_open
+            df["Base_D1"] = base_d1
+            df["Sigma29"] = sigma29
+            df["Open_Hoje"] = open_hoje
             df["Z_Raw_20d"] = z_raw
             df["Z_Score_20d"] = z_raw
             df["Z_Score_Amp_20d"] = z_amp
@@ -1803,6 +1824,117 @@ def _render_iv_cards():
 # ============================================================================
 # Aba 1 — Dashboard
 # ============================================================================
+# Viés do z da abertura — probabilidades EMPÍRICAS do backtest (não curva normal):
+# QQQ desde 1999, 6.960 pregões, z = ln(abertura/base D-1)/sigma29 sem média,
+# mesmo sigma congelado abertura/fechamento. "Continuidade" = fechar no mesmo
+# sinal do gap. Viés a partir de meio sigma; não é gatilho na abertura
+# (gap >= +0,5σ fechou acima da própria abertura em só 53,5%).
+# (selo, prob. fechar no sinal %, n, prob. segurar além de 0,5σ %) por faixa,
+# na ordem: >=+1, +0,5..1, +0,25..0,5, 0..+0,25, -0,25..0, -0,5..-0,25,
+# -1..-0,5, <=-1. Backtest 22/12/2026, máximo de anos de cada ativo.
+_Z_VIES_ATIVOS = {
+    # Probabilidades da FAIXA EXATA do z da abertura (não acumuladas >= limiar):
+    # ex. QQQ entre +0,5σ e +1,0σ fechou positivo em 78,9% (n=966); os 81,3%
+    # são de todos os gaps >= +0,5σ juntos, incluindo os >= +1,0σ.
+    "QQQ": ("QQQ", "desde 1999, 6.960 pregões", [
+        ("VIÉS COMPRADOR FORTE", 90.2, 264, 81.8), ("VIÉS COMPRADOR", 78.9, 966, 61.7),
+        ("INCLINAÇÃO COMPRADORA", 69.5, 1117, None), ("INCLINAÇÃO FRACA COMPRADORA", 60.3, 1488, None),
+        ("INCLINAÇÃO FRACA VENDEDORA", 51.8, 1354, None), ("INCLINAÇÃO VENDEDORA", 67.2, 833, None),
+        ("VIÉS VENDEDOR", 75.0, 659, 56.3), ("VIÉS VENDEDOR FORTE", 87.5, 279, 78.1)]),
+    "^NDX": ("NDX", "desde 1985, 10.356 pregões", [
+        ("VIÉS COMPRADOR FORTE", 91.0, 267, 82.4), ("VIÉS COMPRADOR", 79.7, 897, 61.8),
+        ("INCLINAÇÃO COMPRADORA", 68.3, 1099, None), ("INCLINAÇÃO FRACA COMPRADORA", 62.2, 1736, None),
+        ("INCLINAÇÃO FRACA VENDEDORA", 47.2, 4607, None), ("INCLINAÇÃO VENDEDORA", 67.4, 825, None),
+        ("VIÉS VENDEDOR", 75.8, 645, 55.5), ("VIÉS VENDEDOR FORTE", 88.2, 280, 78.2)]),
+    "^GSPC": ("SPX", "desde 1970, 14.335 pregões (abertura antiga falhada no Yahoo)", [
+        ("VIÉS COMPRADOR FORTE", 90.4, 83, 85.5), ("VIÉS COMPRADOR", 84.4, 346, 70.2),
+        ("INCLINAÇÃO COMPRADORA", 79.5, 599, None), ("INCLINAÇÃO FRACA COMPRADORA", 66.6, 2437, None),
+        ("INCLINAÇÃO FRACA VENDEDORA", 50.5, 10085, None), ("INCLINAÇÃO VENDEDORA", 76.8, 439, None),
+        ("VIÉS VENDEDOR", 81.8, 258, 62.4), ("VIÉS VENDEDOR FORTE", 95.5, 88, 86.4)]),
+    "SPY": ("SPY", "desde 1993, 8.502 pregões", [
+        ("VIÉS COMPRADOR FORTE", 90.1, 313, 82.4), ("VIÉS COMPRADOR", 81.2, 1189, 63.1),
+        ("INCLINAÇÃO COMPRADORA", 69.5, 1416, None), ("INCLINAÇÃO FRACA COMPRADORA", 57.7, 1750, None),
+        ("INCLINAÇÃO FRACA VENDEDORA", 52.7, 1686, None), ("INCLINAÇÃO VENDEDORA", 66.4, 1003, None),
+        ("VIÉS VENDEDOR", 79.6, 776, 57.1), ("VIÉS VENDEDOR FORTE", 85.6, 369, 75.1)]),
+}
+
+
+def _z_vies_leitura(z_open, ticker="QQQ"):
+    # Fronteiras do backtest: >= +0,5σ comprador; <= -0,5σ vendedor.
+    tabela = _Z_VIES_ATIVOS[ticker][2]
+    if z_open >= 1.0:
+        return tabela[0]
+    if z_open >= 0.5:
+        return tabela[1]
+    if z_open >= 0.25:
+        return tabela[2]
+    if z_open > 0:
+        return tabela[3]
+    if z_open > -0.25:
+        return tabela[4]
+    if z_open > -0.5:
+        return tabela[5]
+    if z_open > -1.0:
+        return tabela[6]
+    return tabela[7]
+
+
+def render_z_bias_panel(data_map):
+    st.subheader("Viés do z da abertura — probabilidade de continuidade")
+    colunas = st.columns(4)
+    votos = []
+    for coluna, ticker in zip(colunas, ["QQQ", "^NDX", "^GSPC", "SPY"]):
+        nome, periodo, _ = _Z_VIES_ATIVOS[ticker]
+        df = data_map.get(ticker)
+        with coluna:
+            st.markdown(f"**{nome}**")
+            if df is None or "Z_Open" not in df.columns:
+                st.info("Sem dados.")
+                continue
+            last = df.iloc[-1]
+            z_open = float(last["Z_Open"]) if pd.notna(last["Z_Open"]) else np.nan
+            z_now = float(last["Z_Score_20d"]) if pd.notna(last["Z_Score_20d"]) else np.nan
+            if not np.isfinite(z_open):
+                st.info("Sem z da abertura ainda.")
+                continue
+            selo, prob, n, segura = _z_vies_leitura(z_open, ticker)
+            cor = UP if z_open > 0 else (DOWN if z_open < 0 else AMBER)
+            sinal = "positivo" if z_open > 0 else "negativo"
+            if abs(z_open) >= 0.5:
+                votos.append(1 if z_open > 0 else -1)
+            st.metric("Z da abertura (gap)", f"{z_open:+.2f}σ")
+            st.metric("Z agora", f"{z_now:+.2f}σ" if np.isfinite(z_now) else "-")
+            st.metric(f"Fechar {sinal} (backtest)", f"{prob:.1f}%")
+            st.metric("Segurar além de 0,5σ",
+                      f"{segura:.1f}%" if segura is not None else "—")
+            st.markdown(
+                f'<div style="font-size:1.05rem;font-weight:800;color:{cor}">{selo}</div>',
+                unsafe_allow_html=True)
+            base = float(last["Base_D1"]) if pd.notna(last["Base_D1"]) else np.nan
+            abertura = float(last["Open_Hoje"]) if pd.notna(last["Open_Hoje"]) else np.nan
+            sigma = float(last["Sigma29"]) if pd.notna(last["Sigma29"]) else np.nan
+            if np.isfinite(base) and np.isfinite(abertura) and np.isfinite(sigma):
+                st.caption(
+                    f"Base D-1 {base:,.2f} · abertura {abertura:,.2f} · "
+                    f"σ29 {sigma * 100:.2f}% · +0,5σ {base * (1 + 0.5 * sigma):,.2f} · "
+                    f"−0,5σ {base * (1 - 0.5 * sigma):,.2f} · n={n:,} · {periodo}.")
+    if votos and all(v == votos[0] for v in votos) and len(votos) >= 2:
+        lado = "comprador" if votos[0] > 0 else "vendedor"
+        st.success(f"Consenso de meio sigma: {len(votos)} de 4 ativos abriram além de "
+                   f"0,5σ para o lado {lado} — viés dos dois mercados, não só do Nasdaq.")
+    elif len(votos) >= 2:
+        st.warning("Sem consenso de meio sigma: ativos além de 0,5σ em lados opostos "
+                   "— divergência entre Nasdaq e S&P, reduzir a confiança no viés.")
+    st.caption(
+        "Probabilidades empíricas da faixa exata do z da abertura (máximo de anos de cada ativo; não é a acumulada acima do limiar), "
+        "z = ln(abertura/base D-1)/σ29 sem média, mesmo sigma congelado. "
+        "Continuidade = fechar no mesmo sinal do gap. Viés a partir de meio sigma; "
+        "abaixo disso é só inclinação. Não é gatilho na abertura: gap ≥+0,5σ "
+        "fechou acima da própria abertura em só ~53% — o gap já fez o movimento, "
+        "a entrada continua sendo o pullback a favor. SPX: abertura antiga falhada "
+        "no Yahoo, probabilidade otimista; a régua honesta da família S&P é o SPY.")
+
+
 def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_chart, ncols,
                      rss_weights, max_delay, ma_tol, ma_sound, group_equal):
     try:
@@ -1910,6 +2042,7 @@ def render_dashboard(rsi_len, ma_len, include_extended, closed_only, candles_cha
     rss_val, rss_regime, rss_color, rss_detail_df = calculate_risk_sentiment_score(rss_inputs)
     rss_eq_val, rss_eq_regime, rss_eq_color = calculate_unweighted_rss(rss_detail_df)
 
+    render_z_bias_panel(data_map)
     render_iv_panel()
     render_fx_nq_panel(summary_df, rsi_col)
     render_summary_panel(counts, score, rss_val, rss_regime, rss_color,
@@ -2117,9 +2250,13 @@ def render_gex(symbols, max_expirations, weight_label, window_pct, rate):
 #   DEX      = DEX call + DEX put
 #   d1 call  = NORM.S.INV(Delta_call)    d1 put = NORM.S.INV(Delta_put + 1)
 #   Vanna    = -pdf(d1) * (d1 - IV) / IV * OI   ;  VEX = Vanna call - Vanna put
-# O Yahoo não entrega delta/gamma: são calculados por Black-Scholes com a IV
-# do Yahoo em cada strike. A quantidade absoluta pode diferir da CBOE, mas a
-# proporção por strike é preservada (wall no mesmo strike).
+# O Yahoo não entrega delta/gamma: são calculados por Black-Scholes com a
+# IV ATM do vencimento (a mesma para todos os strikes). Com a IV de cada
+# strike, a IV das asas (zerada ou muito esticada) infla o gamma longe do
+# spot e desloca a wall (no exemplo CBOE de 10/12, Call Wall 646 -> 650;
+# com IV ATM volta a 646/637). A quantidade absoluta pode diferir da CBOE,
+# mas a proporção por strike é preservada (wall no mesmo strike). A coluna
+# IV continua a do Yahoo em cada strike, como na planilha.
 # Uso dele: GEX 0DTE acumulado + DEX 0DTE mostram o viés do dia; Call/Put
 # Wall são as defesas; Vanna é o ajuste quando a IV anda.
 # ============================================================================
@@ -2129,7 +2266,31 @@ _NORM_DIST = _NormalDist()
 UP_VIVO, DOWN_VIVO = "#00ff88", "#ff2d55"
 
 
-def _planilha_side(df, is_call, spot, T, r, q):
+def _planilha_iv_atm(calls, puts, spot):
+    """IV de referência do vencimento: média call/put do strike mais perto
+    do spot com IV válida do Yahoo. É a IV do delta/gamma de todos os
+    strikes (ver comentário acima)."""
+    candidatos = {}
+    for df in (calls, puts):
+        if df is None or len(df) == 0:
+            continue
+        d = df.copy()
+        for c in ("strike", "impliedVolatility"):
+            if c not in d.columns:
+                d[c] = np.nan
+            d[c] = pd.to_numeric(d[c], errors="coerce")
+        d = d[d["strike"].notna() & (d["strike"] > 0)
+              & d["impliedVolatility"].between(MIN_IV, MAX_IV)]
+        for strike, iv in zip(d["strike"], d["impliedVolatility"]):
+            candidatos.setdefault(float(strike), []).append(float(iv))
+    for strike in sorted(candidatos, key=lambda k: abs(k - spot)):
+        ivs = candidatos[strike]
+        if ivs:
+            return sum(ivs) / len(ivs)
+    return np.nan
+
+
+def _planilha_side(df, is_call, spot, T, r, q, iv_ref=np.nan):
     if df is None or len(df) == 0:
         return pd.DataFrame(columns=["strike", "iv", "volume", "oi", "delta", "gamma"])
     d = df.copy()
@@ -2158,7 +2319,10 @@ def _planilha_side(df, is_call, spot, T, r, q):
     if out.empty:
         return out.assign(delta=[], gamma=[])
     K = out["strike"].to_numpy(dtype=float)
-    sigma = out["iv"].to_numpy(dtype=float)
+    # Delta/gamma com a IV ATM do vencimento; sem ela, IV de cada strike.
+    sigma = (np.full(len(out), float(iv_ref))
+             if np.isfinite(iv_ref) and iv_ref > 0
+             else out["iv"].to_numpy(dtype=float))
     out["delta"] = bsm_delta(spot, K, T, sigma, r, q, np.full(len(out), is_call))
     out["gamma"] = bsm_gamma(spot, K, T, sigma, r, q)
     return out
@@ -2166,9 +2330,10 @@ def _planilha_side(df, is_call, spot, T, r, q):
 
 def planilha_compute(calls, puts, spot, T, r=DEFAULT_RATE, q=0.006):
     """Réplica exata das fórmulas da planilha grafico QQQ sobre a cadeia Yahoo."""
-    c = _planilha_side(calls, True, spot, T, r, q).add_suffix("_call").rename(
+    iv_ref = _planilha_iv_atm(calls, puts, spot)
+    c = _planilha_side(calls, True, spot, T, r, q, iv_ref).add_suffix("_call").rename(
         columns={"strike_call": "strike"})
-    p = _planilha_side(puts, False, spot, T, r, q).add_suffix("_put").rename(
+    p = _planilha_side(puts, False, spot, T, r, q, iv_ref).add_suffix("_put").rename(
         columns={"strike_put": "strike"})
     res = c.merge(p, on="strike", how="outer").fillna(0.0).sort_values("strike")
     res = res.head(497).reset_index(drop=True)  # limite da planilha: linha 500
@@ -2256,7 +2421,7 @@ def _planilha_buscar(symbol="QQQ", max_vencimentos=3):
     q = GEX_DIVIDEND_YIELD.get(symbol, 0.0)
     resultados = {}
     for exp in open_exps[:max_vencimentos]:
-        calls, puts = _gex_fetch_chain(tk, symbol, exp, exp_ts)
+        _, calls, puts = _gex_fetch_chain(tk, symbol, exp, exp_ts)
         T = years_to_close(exp, now_ny)
         res = planilha_compute(calls, puts, spot, T, DEFAULT_RATE, q)
         if not res.empty:
@@ -2273,7 +2438,7 @@ def render_gex_planilha():
     st.caption(
         "Mesmas fórmulas da planilha (Gamma/Delta × Open Interest × Volume), "
         "com a cadeia do Yahoo Finance. Delta/gamma calculados por Black-Scholes "
-        "com a IV do Yahoo: a quantidade pode diferir da CBOE, a proporção por "
+        "com a IV ATM do Yahoo: a quantidade pode diferir da CBOE, a proporção por "
         "strike e a wall são as mesmas. GEX acumulado + DEX mostram o viés do dia.")
     col_ativo, col_botao = st.columns([1, 3])
     symbol = col_ativo.selectbox("Ativo", ["QQQ", "SPY", "^NDX", "^SPX"],
