@@ -2319,6 +2319,10 @@ def _planilha_side(df, is_call, spot, T, r, q, iv_ref=np.nan):
                              d["strike"].to_numpy(dtype=float), T, r, q,
                              np.full(len(d), is_call))
         iv = iv.fillna(pd.Series(iv_mid, index=d.index))
+    # Não descartar strike sem IV: a CBOE inclui todos os strikes, e
+    # descartar um strike com volume/OI grandes desloca a wall. Sem IV
+    # válida, usa a IV ATM do vencimento naquele strike.
+    iv = iv.fillna(float(iv_ref)) if np.isfinite(iv_ref) and iv_ref > 0 else iv
     out = pd.DataFrame({
         "strike": d["strike"].astype(float),
         "iv": iv.astype(float),
