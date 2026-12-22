@@ -304,6 +304,10 @@ class _YahooDirect:
             # 2) crumb
             status, text = self._http_get(
                 "https://query1.finance.yahoo.com/v1/test/getcrumb")
+            if status == 429:
+                _time.sleep(5.0)
+                status, text = self._http_get(
+                    "https://query2.finance.yahoo.com/v1/test/getcrumb")
             crumb = (text or "").strip()
             if status != 200 or not crumb or "<" in crumb:
                 raise RuntimeError(f"crumb do Yahoo falhou (HTTP {status})")
@@ -406,6 +410,9 @@ def _gex_get_expirations(tk: yf.Ticker, symbol: str):
     cached = _EXP_CACHE.get(symbol)
     if cached and now - cached[0] < _EXP_CACHE_TTL_S and cached[1]:
         return cached[1], cached[2], float("nan"), "cache", ""
+    # Cache vencido: guarda para usar se o Yahoo limitar (429) — a lista de
+    # vencimentos muda pouco e a cadeia ainda é buscada ao vivo.
+    stale = cached if cached and cached[1] else None
 
     erros = []
     # 1) yfinance (2 tentativas: se vier vazio, o fallback é mais rápido
@@ -443,6 +450,8 @@ def _gex_get_expirations(tk: yf.Ticker, symbol: str):
         return exps, parsed["exp_ts"], parsed["spot"], "api-direta", ""
     except Exception as exc:
         erros.append(f"api-direta: {exc}")
+    if stale is not None:
+        return stale[1], stale[2], float("nan"), "cache-vencido", ""
     return (), {}, float("nan"), "", " | ".join(erros)[:220]
 
 
@@ -2417,7 +2426,17 @@ def _planilha_buscar(symbol="QQQ", max_vencimentos=3):
     now_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
     all_exps, exp_ts, spot_direto, fonte, exp_err = _gex_get_expirations(tk, symbol)
     if not all_exps:
-        raise RuntimeError(exp_err or "Yahoo não retornou vencimentos")
+        # Yahoo limitou a lista (429/vazia): QQQ/SPY têm vencimento em dia
+        # útil, então tenta as próximas datas direto na cadeia.
+        candidatas = []
+        dia = now_ny.normalize()
+        for i in range(8):
+            d = dia + pd.Timedelta(days=i)
+            if d.weekday() < 5:
+                candidatas.append(d.strftime("%Y-%m-%d"))
+        all_exps = tuple(candidatas)
+        exp_ts = {e: _exp_str_to_ts(e) for e in all_exps}
+        fonte = "datas-candidatas"
     open_exps = _gex_open_expirations(all_exps, now_ny)
     if not open_exps:
         raise RuntimeError("todos os vencimentos retornados já expiraram")
@@ -2426,14 +2445,23 @@ def _planilha_buscar(symbol="QQQ", max_vencimentos=3):
         raise RuntimeError("spot indisponível no Yahoo")
     q = GEX_DIVIDEND_YIELD.get(symbol, 0.0)
     resultados = {}
-    for exp in open_exps[:max_vencimentos]:
-        _, calls, puts = _gex_fetch_chain(tk, symbol, exp, exp_ts)
+    ultimo_erro = ""
+    for exp in open_exps:
+        if len(resultados) >= max_vencimentos:
+            break
+        try:
+            _, calls, puts = _gex_fetch_chain(tk, symbol, exp, exp_ts)
+        except Exception as exc:
+            ultimo_erro = str(exc)
+            continue
         T = years_to_close(exp, now_ny)
         res = planilha_compute(calls, puts, spot, T, DEFAULT_RATE, q)
         if not res.empty:
             resultados[exp] = res
     if not resultados:
-        raise RuntimeError("cadeia vazia após filtros (sem IV válida)")
+        raise RuntimeError(
+            "Yahoo limitou as buscas (429) e nenhuma cadeia voltou; "
+            "aguarde 2–5 minutos sem clicar e tente uma vez. " + ultimo_erro[:160])
     return {"symbol": symbol, "spot": float(spot), "fonte": fonte,
             "buscado_em": now_ny.strftime("%d/%m %H:%M ET"),
             "resultados": resultados}
