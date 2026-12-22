@@ -2106,6 +2106,262 @@ def render_gex(symbols, max_expirations, weight_label, window_pct, rate):
 
 
 # ============================================================================
+# Aba GEX 0DTE Yahoo — réplica da planilha "grafico QQQ" com dados do Yahoo
+# Fórmulas EXATAS da planilha (colunas W:AK), sem mudar nenhum cálculo:
+#   GEX call = Gamma_call * OI_call * Volume_call * 100 * spot^2 * 0,01
+#   GEX put  = Gamma_put  * OI_put  * Volume_put  * 100 * spot^2 * 0,01
+#   GEX      = GEX call - GEX put        (Call Wall = maior barra positiva;
+#                                         Put Wall  = maior barra negativa)
+#   DEX call = Delta_call * OI_call * Volume_call * 100
+#   DEX put  = Delta_put  * OI_put  * Volume_put  * 100
+#   DEX      = DEX call + DEX put
+#   d1 call  = NORM.S.INV(Delta_call)    d1 put = NORM.S.INV(Delta_put + 1)
+#   Vanna    = -pdf(d1) * (d1 - IV) / IV * OI   ;  VEX = Vanna call - Vanna put
+# O Yahoo não entrega delta/gamma: são calculados por Black-Scholes com a IV
+# do Yahoo em cada strike. A quantidade absoluta pode diferir da CBOE, mas a
+# proporção por strike é preservada (wall no mesmo strike).
+# Uso dele: GEX 0DTE acumulado + DEX 0DTE mostram o viés do dia; Call/Put
+# Wall são as defesas; Vanna é o ajuste quando a IV anda.
+# ============================================================================
+from statistics import NormalDist as _NormalDist
+
+_NORM_DIST = _NormalDist()
+UP_VIVO, DOWN_VIVO = "#00ff88", "#ff2d55"
+
+
+def _planilha_side(df, is_call, spot, T, r, q):
+    if df is None or len(df) == 0:
+        return pd.DataFrame(columns=["strike", "iv", "volume", "oi", "delta", "gamma"])
+    d = df.copy()
+    for c in _NUM_COLS:
+        if c not in d.columns:
+            d[c] = np.nan
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+    d = d[d["strike"].notna() & (d["strike"] > 0)].copy()
+    if d.empty:
+        return pd.DataFrame(columns=["strike", "iv", "volume", "oi", "delta", "gamma"])
+    iv = d["impliedVolatility"].where(d["impliedVolatility"].between(MIN_IV, MAX_IV))
+    falta = iv.isna()
+    if falta.any():  # IV do Yahoo ausente: recalcula pelo mid, como no módulo GEX
+        two_sided = (d["bid"] > 0) & (d["ask"] >= d["bid"])
+        mid = ((d["bid"] + d["ask"]) / 2.0).where(two_sided)
+        iv_mid = implied_vol(mid.to_numpy(dtype=float), spot,
+                             d["strike"].to_numpy(dtype=float), T, r, q,
+                             np.full(len(d), is_call))
+        iv = iv.fillna(pd.Series(iv_mid, index=d.index))
+    out = pd.DataFrame({
+        "strike": d["strike"].astype(float),
+        "iv": iv.astype(float),
+        "volume": d["volume"].fillna(0.0).astype(float),
+        "oi": d["openInterest"].fillna(0.0).astype(float),
+    }).dropna(subset=["iv"])
+    if out.empty:
+        return out.assign(delta=[], gamma=[])
+    K = out["strike"].to_numpy(dtype=float)
+    sigma = out["iv"].to_numpy(dtype=float)
+    out["delta"] = bsm_delta(spot, K, T, sigma, r, q, np.full(len(out), is_call))
+    out["gamma"] = bsm_gamma(spot, K, T, sigma, r, q)
+    return out
+
+
+def planilha_compute(calls, puts, spot, T, r=DEFAULT_RATE, q=0.006):
+    """Réplica exata das fórmulas da planilha grafico QQQ sobre a cadeia Yahoo."""
+    c = _planilha_side(calls, True, spot, T, r, q).add_suffix("_call").rename(
+        columns={"strike_call": "strike"})
+    p = _planilha_side(puts, False, spot, T, r, q).add_suffix("_put").rename(
+        columns={"strike_put": "strike"})
+    res = c.merge(p, on="strike", how="outer").fillna(0.0).sort_values("strike")
+    res = res.head(497).reset_index(drop=True)  # limite da planilha: linha 500
+    res["gex_call"] = (res["gamma_call"] * res["oi_call"] * res["volume_call"]
+                       * 100 * spot ** 2 * 0.01)
+    res["gex_put"] = (res["gamma_put"] * res["oi_put"] * res["volume_put"]
+                      * 100 * spot ** 2 * 0.01)
+    res["gex"] = res["gex_call"] - res["gex_put"]
+    res["dex_call"] = res["delta_call"] * res["oi_call"] * res["volume_call"] * 100
+    res["dex_put"] = res["delta_put"] * res["oi_put"] * res["volume_put"] * 100
+    res["dex"] = res["dex_call"] + res["dex_put"]
+
+    def _vanna(delta, iv, oi, is_call):
+        valores = []
+        for dl, sg, o in zip(delta, iv, oi):
+            prob = dl if is_call else dl + 1.0
+            if 0.0 < prob < 1.0 and sg > 0:
+                d1 = _NORM_DIST.inv_cdf(prob)
+                pdf = math.exp(-0.5 * d1 * d1) / SQRT_2PI
+                valores.append(-pdf * (d1 - sg) / sg * o)
+            else:
+                valores.append(0.0)
+        return valores
+
+    res["vanna_call"] = _vanna(res["delta_call"], res["iv_call"], res["oi_call"], True)
+    res["vanna_put"] = _vanna(res["delta_put"], res["iv_put"], res["oi_put"], False)
+    res["vex"] = res["vanna_call"] - res["vanna_put"]
+    res["gex_acumulado"] = res["gex"].cumsum()
+    res["vex_chart"] = np.where((res["iv_call"] == 0) | (res["iv_put"] == 0),
+                                np.nan, res["vex"])
+    return res
+
+
+def planilha_summary(res, spot):
+    idx_call = int(np.argmax(res["gex"].values))
+    idx_put = int(np.argmin(res["gex"].values))
+    return {
+        "spot": spot,
+        "call_wall": float(res["strike"].iloc[idx_call]),
+        "put_wall": float(res["strike"].iloc[idx_put]),
+        "gex_acumulado": float(res["gex"].sum()),
+        "net_dex": float(res["dex"].sum()),
+        "net_vex": float(res["vex"].sum()),
+    }
+
+
+def _planilha_chart(res, col, title, spot, call_wall, put_wall):
+    d = res.dropna(subset=[col])
+    colors = [UP_VIVO if v >= 0 else DOWN_VIVO for v in d[col]]
+    fig = go.Figure(go.Bar(
+        x=d["strike"], y=d[col],
+        marker=dict(color=colors, opacity=1.0, line=dict(color=colors, width=1.2)),
+        hovertemplate="Strike %{x:,.0f}<br>%{y:,.0f}<extra></extra>"))
+    for xv, cor, dash, txt in ((spot, "#ffffff", "dash", "Spot"),
+                               (call_wall, UP_VIVO, "dashdot", "Call Wall"),
+                               (put_wall, DOWN_VIVO, "dashdot", "Put Wall")):
+        fig.add_vline(x=xv, line_color=cor, line_width=2.5, line_dash=dash,
+                      annotation_text=txt, annotation_position="top")
+    fig.update_layout(
+        title=title, xaxis_title="Strike", height=430, template="plotly_dark",
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(255,255,255,0.06)",
+        margin=dict(l=10, r=10, t=50, b=10), font=dict(color="#ffffff", size=13),
+        xaxis=dict(range=[spot * 0.90, spot * 1.10],
+                   gridcolor="rgba(255,255,255,0.18)",
+                   zerolinecolor="rgba(255,255,255,0.45)"),
+        yaxis=dict(gridcolor="rgba(255,255,255,0.18)",
+                   zerolinecolor="rgba(255,255,255,0.55)", zerolinewidth=1.5),
+        showlegend=False)
+    return fig
+
+
+def _planilha_buscar(symbol="QQQ", max_vencimentos=3):
+    """Busca os vencimentos mais próximos no Yahoo e calcula pela planilha."""
+    tk = yf.Ticker(symbol)
+    now_ny = pd.Timestamp.now(tz=TIMEZONE_NY)
+    all_exps, exp_ts, spot_direto, fonte, exp_err = _gex_get_expirations(tk, symbol)
+    if not all_exps:
+        raise RuntimeError(exp_err or "Yahoo não retornou vencimentos")
+    open_exps = _gex_open_expirations(all_exps, now_ny)
+    if not open_exps:
+        raise RuntimeError("todos os vencimentos retornados já expiraram")
+    spot = spot_direto if np.isfinite(spot_direto) and spot_direto > 0 else _gex_get_spot(tk)
+    if not np.isfinite(spot) or spot <= 0:
+        raise RuntimeError("spot indisponível no Yahoo")
+    q = GEX_DIVIDEND_YIELD.get(symbol, 0.0)
+    resultados = {}
+    for exp in open_exps[:max_vencimentos]:
+        calls, puts = _gex_fetch_chain(tk, symbol, exp, exp_ts)
+        T = years_to_close(exp, now_ny)
+        res = planilha_compute(calls, puts, spot, T, DEFAULT_RATE, q)
+        if not res.empty:
+            resultados[exp] = res
+    if not resultados:
+        raise RuntimeError("cadeia vazia após filtros (sem IV válida)")
+    return {"symbol": symbol, "spot": float(spot), "fonte": fonte,
+            "buscado_em": now_ny.strftime("%d/%m %H:%M ET"),
+            "resultados": resultados}
+
+
+def render_gex_planilha():
+    st.subheader("GEX 0DTE Yahoo — cálculo da planilha grafico QQQ")
+    st.caption(
+        "Mesmas fórmulas da planilha (Gamma/Delta × Open Interest × Volume), "
+        "com a cadeia do Yahoo Finance. Delta/gamma calculados por Black-Scholes "
+        "com a IV do Yahoo: a quantidade pode diferir da CBOE, a proporção por "
+        "strike e a wall são as mesmas. GEX acumulado + DEX mostram o viés do dia.")
+    col_ativo, col_botao = st.columns([1, 3])
+    symbol = col_ativo.selectbox("Ativo", ["QQQ", "SPY", "^NDX", "^SPX"],
+                                 index=0, key="planilha_symbol")
+    if col_botao.button("Buscar no Yahoo Finance", key="planilha_buscar"):
+        try:
+            with st.spinner("Buscando cadeia no Yahoo Finance..."):
+                st.session_state["gex_planilha"] = _planilha_buscar(symbol, 3)
+        except Exception as exc:
+            st.error(f"Falha no Yahoo Finance: {exc} "
+                     "Nenhum número velho é mostrado; tente de novo ou use o CSV da CBOE.")
+            st.session_state.pop("gex_planilha", None)
+    dados = st.session_state.get("gex_planilha")
+    if not dados:
+        st.info("Clique em **Buscar no Yahoo Finance** para carregar o GEX 0DTE.")
+        return
+    vencimentos = list(dados["resultados"].keys())
+    from datetime import date as _date
+
+    def _rotulo(v):
+        try:
+            dte = (_date.fromisoformat(str(v)[:10]) - _date.today()).days
+        except ValueError:
+            return str(v)
+        if dte == 0:
+            return f"{v} (0DTE — hoje)"
+        if dte == 1:
+            return f"{v} (1 dia)"
+        return f"{v} ({dte} dias)" if dte > 1 else str(v)
+
+    escolha = st.selectbox("Vencimento", vencimentos, index=0,
+                           format_func=_rotulo, key="planilha_vencimento")
+    res = dados["resultados"][escolha]
+    spot = dados["spot"]
+    s = planilha_summary(res, spot)
+    st.caption(f"{dados['symbol']} · spot {spot:,.2f} · buscado {dados['buscado_em']} "
+               f"· fonte {dados['fonte']}")
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    c1.metric("Spot", f"{s['spot']:,.2f}")
+    c2.metric("Call Wall", f"{s['call_wall']:,.0f}")
+    c3.metric("Put Wall", f"{s['put_wall']:,.0f}")
+    c4.metric("GEX acumulado (total)", f"{s['gex_acumulado']:,.0f}")
+    c5.metric("Net DEX 0DTE", f"{s['net_dex']:,.0f}")
+    c6.metric("Net VEX", f"{s['net_vex']:,.0f}")
+    vies_gex = "positivo (dealer freia / retorno ao valor)" if s["gex_acumulado"] > 0 \
+        else "negativo (dealer amplifica / aceitação)"
+    vies_dex = "comprador" if s["net_dex"] > 0 else "vendedor"
+    st.info(f"Viés do dia pela sua leitura: GEX acumulado {vies_gex}; "
+            f"DEX 0DTE {vies_dex}. Defesas: Put Wall {s['put_wall']:,.0f} — "
+            f"Call Wall {s['call_wall']:,.0f}.")
+    stretch(st.plotly_chart,
+            _planilha_chart(res, "gex", "GEX — Gamma por strike", spot,
+                            s["call_wall"], s["put_wall"]),
+            key="planilha_chart_gex", config={"displayModeBar": False})
+    stretch(st.plotly_chart,
+            _planilha_chart(res, "dex", "DEX — Delta por strike", spot,
+                            s["call_wall"], s["put_wall"]),
+            key="planilha_chart_dex", config={"displayModeBar": False})
+    stretch(st.plotly_chart,
+            _planilha_chart(res, "vex_chart", "VANNA (VEX) — por strike", spot,
+                            s["call_wall"], s["put_wall"]),
+            key="planilha_chart_vex", config={"displayModeBar": False})
+    fig_acum = go.Figure(go.Scatter(
+        x=res["strike"], y=res["gex_acumulado"], mode="lines",
+        line=dict(color="#ffffff", width=2.5),
+        hovertemplate="Strike %{x:,.0f}<br>GEX acumulado %{y:,.0f}<extra></extra>"))
+    fig_acum.add_hline(y=0, line_color="rgba(255,255,255,0.55)", line_width=1.5)
+    fig_acum.add_vline(x=spot, line_color="#ffffff", line_width=2.5,
+                       line_dash="dash", annotation_text="Spot",
+                       annotation_position="top")
+    fig_acum.update_layout(
+        title="GEX acumulado por strike", xaxis_title="Strike", height=380,
+        template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(255,255,255,0.06)", margin=dict(l=10, r=10, t=50, b=10),
+        font=dict(color="#ffffff", size=13),
+        xaxis=dict(range=[spot * 0.90, spot * 1.10],
+                   gridcolor="rgba(255,255,255,0.18)"),
+        yaxis=dict(gridcolor="rgba(255,255,255,0.18)"), showlegend=False)
+    stretch(st.plotly_chart, fig_acum, key="planilha_chart_acum",
+            config={"displayModeBar": False})
+    st.download_button(
+        "Baixar resultados por strike (CSV)",
+        data=res.to_csv(index=False).encode("utf-8"),
+        file_name="gex_dex_vanna_yahoo_planilha.csv", mime="text/csv",
+        key="planilha_download")
+
+
+# ============================================================================
 # Main
 # ============================================================================
 def _fragment(fn, every):
@@ -2153,8 +2409,12 @@ def main():
     macro_args = (int(rsi_len), int(ma_len), include_extended, closed_only, candles_chart,
                   ncols, rss_weights, float(max_delay), float(ma_tol), bool(ma_sound),
                   bool(group_equal))
-    _fragment(lambda: render_dashboard(*macro_args),
-              MACRO_REFRESH_S if auto_refresh else None)()
+    aba_macro, aba_gex = st.tabs(["Viés Macro 15M", "GEX 0DTE Yahoo (planilha)"])
+    with aba_macro:
+        _fragment(lambda: render_dashboard(*macro_args),
+                  MACRO_REFRESH_S if auto_refresh else None)()
+    with aba_gex:
+        render_gex_planilha()
 
 
 if __name__ == "__main__":
