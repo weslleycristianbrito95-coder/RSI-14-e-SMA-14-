@@ -2310,15 +2310,31 @@ def _planilha_side(df, is_call, spot, T, r, q, iv_ref=np.nan):
     d = d[d["strike"].notna() & (d["strike"] > 0)].copy()
     if d.empty:
         return pd.DataFrame(columns=["strike", "iv", "volume", "oi", "delta", "gamma"])
-    iv = d["impliedVolatility"].where(d["impliedVolatility"].between(MIN_IV, MAX_IV))
-    falta = iv.isna()
-    if falta.any():  # IV do Yahoo ausente: recalcula pelo mid, como no módulo GEX
-        two_sided = (d["bid"] > 0) & (d["ask"] >= d["bid"])
-        mid = ((d["bid"] + d["ask"]) / 2.0).where(two_sided)
-        iv_mid = implied_vol(mid.to_numpy(dtype=float), spot,
-                             d["strike"].to_numpy(dtype=float), T, r, q,
-                             np.full(len(d), is_call))
-        iv = iv.fillna(pd.Series(iv_mid, index=d.index))
+    # IV pelo mid bid/ask com o MESMO T (horas até as 16:00 ET) do
+    # delta/gamma — não pelo campo impliedVolatility do Yahoo. Aquele
+    # campo não usa o tempo intradiário restante: no 0DTE da tarde ele
+    # fica baixo demais para o T em horas, o gamma colapsa nos strikes
+    # do spot (gráfico com 2 barras gigantes) e as walls caem um strike
+    # abaixo da CBOE, como nos prints de 22/12. IV do mid com T
+    # intradiário reproduz o gamma da CBOE: no arquivo CBOE de 10/12,
+    # walls 646/637 e GEX acumulado a ~1% do oficial. O campo do Yahoo
+    # só entra onde não há bid/ask para implied.
+    iv_yahoo = d["impliedVolatility"].where(
+        d["impliedVolatility"].between(MIN_IV, MAX_IV))
+    two_sided = (d["bid"] > 0) & (d["ask"] >= d["bid"])
+    mid = ((d["bid"] + d["ask"]) / 2.0).where(two_sided)
+    iv_mid = pd.Series(
+        implied_vol(mid.to_numpy(dtype=float), spot,
+                    d["strike"].to_numpy(dtype=float), T, r, q,
+                    np.full(len(d), is_call)), index=d.index)
+    iv = iv_mid.fillna(iv_yahoo)
+    # Referência ATM na mesma escala da IV do mid (a do campo Yahoo
+    # limitaria o cap numa escala errada): IV do mid do strike válido
+    # mais perto do spot deste lado; sem mid, cai para a ATM do Yahoo.
+    validos = iv_mid[iv_mid.between(MIN_IV, MAX_IV)]
+    if not validos.empty:
+        perto = (d.loc[validos.index, "strike"] - spot).abs().idxmin()
+        iv_ref = float(iv_mid.loc[perto])
     # Não descartar strike sem IV: a CBOE inclui todos os strikes, e
     # descartar um strike com volume/OI grandes desloca a wall. Sem IV
     # válida, usa a IV ATM do vencimento naquele strike.
@@ -2406,16 +2422,19 @@ def _planilha_chart(res, col, title, spot, call_wall, put_wall):
         x=d["strike"], y=d[col], width=0.85,
         marker=dict(color=colors, opacity=1.0, line=dict(color=colors, width=1.2)),
         hovertemplate="Strike %{x:,.0f}<br>%{y:,.0f}<extra></extra>"))
-    for xv, cor, dash, txt in ((spot, "#ffffff", "dash", "Spot"),
-                               (call_wall, UP_VIVO, "dashdot", "Call Wall"),
-                               (put_wall, DOWN_VIVO, "dashdot", "Put Wall")):
+    # Rótulos em alturas/lados diferentes: com spot e walls a 1 strike
+    # um do outro, os três no topo se sobrepunham e ficavam ilegíveis.
+    for xv, cor, dash, txt, pos in ((spot, "#ffffff", "dash", "Spot", "top"),
+                                    (call_wall, UP_VIVO, "dashdot", "Call Wall", "top right"),
+                                    (put_wall, DOWN_VIVO, "dashdot", "Put Wall", "top left")):
         fig.add_vline(x=xv, line_color=cor, line_width=2.5, line_dash=dash,
-                      annotation_text=txt, annotation_position="top")
+                      annotation_text=txt, annotation_position=pos)
     fig.update_layout(
         title=title, xaxis_title="Strike", height=430, template="plotly_dark",
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(255,255,255,0.06)",
         margin=dict(l=10, r=10, t=50, b=10), font=dict(color="#ffffff", size=13),
-        xaxis=dict(range=[spot * 0.965, spot * 1.035],
+        xaxis=dict(range=[spot * 0.965, spot * 1.035], dtick=5,
+                   tickformat=",.0f",
                    gridcolor="rgba(255,255,255,0.18)",
                    zerolinecolor="rgba(255,255,255,0.45)"),
         yaxis=dict(gridcolor="rgba(255,255,255,0.18)",
@@ -2477,7 +2496,7 @@ def render_gex_planilha():
     st.caption(
         "Mesmas fórmulas da planilha (Gamma/Delta × Open Interest × Volume), "
         "com a cadeia do Yahoo Finance. Delta/gamma calculados por Black-Scholes "
-        "com a IV de cada strike do Yahoo (limitada a 0,6x–1,8x a IV ATM, "
+        "com a IV de cada strike pelo mid bid/ask e tempo até as 16:00 ET (limitada a 0,6x–1,8x a IV ATM, "
         "para preservar o skew sem inflar as asas): a quantidade pode diferir da CBOE, a proporção por "
         "strike e a wall são as mesmas. GEX acumulado + DEX mostram o viés do dia.")
     col_ativo, col_botao = st.columns([1, 3])
